@@ -1,3 +1,9 @@
+> [!NOTE]
+> **This is a modified version** of [snicolast/SegaRally2Native](https://github.com/snicolast/SegaRally2Native),
+> with the first steps of an unofficial Android port (see [android/](android/README.md)). The original
+> project is by snicolast, who did not make these changes. The same [LICENSE](LICENSE) applies:
+> do not share compiled builds, APKs included.
+
 <h1 align="center">Nico SR2</h1>
 
 <p align="center">
