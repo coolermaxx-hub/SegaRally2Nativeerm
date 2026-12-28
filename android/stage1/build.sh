@@ -4,7 +4,7 @@
 # The game's code and ROM are not used. Do not share the APK (LICENSE).
 #
 # The tools can be named by environment variables, to try the script on a PC:
-# CC CXX GLSLANG AAPT2 D8 APKSIGNER ANDROID_JAR LIBCXX SR2_WORK
+# CC CXX GLSLANG D8 APKSIGNER LIBCXX SR2_WORK
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -24,7 +24,7 @@ if [ "$IN_TERMUX" = 1 ]; then
     say "1/7 Tools (the first time: about 250 MB to download, 1 GB on the phone)"
     # Only what is missing, so running this again is quick
     missing=()
-    for t in clang:clang cmake:cmake ninja:ninja aapt2:aapt2 d8:d8 apksigner:apksigner keytool:openjdk-21 curl:curl unzip:unzip zip:zip python3:python; do
+    for t in clang:clang cmake:cmake ninja:ninja d8:d8 apksigner:apksigner keytool:openjdk-21 curl:curl unzip:unzip zip:zip python3:python; do
         command -v "${t%%:*}" >/dev/null || missing+=("${t##*:}")
     done
     if [ ${#missing[@]} -gt 0 ]; then
@@ -34,7 +34,6 @@ fi
 
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
-AAPT2=${AAPT2:-aapt2}
 D8=${D8:-d8}
 APKSIGNER=${APKSIGNER:-apksigner}
 LIBCXX=${LIBCXX:-${PREFIX:-/usr}/lib/libc++_shared.so}
@@ -93,23 +92,9 @@ $CXX -shared -Wl,-soname,libmain.so -Wl,-z,max-page-size=16384 -Wl,--no-undefine
     "$SDL_LIB" -ldl -lm -o "$APK/lib/arm64-v8a/libmain.so"
 
 say "6/7 The APK"
-# The names of Android's own attributes: Google's android.jar or, without it, the phone's framework
-JAR=${ANDROID_JAR:-$WORK/android-35/android.jar}
-if [ ! -f "$JAR" ]; then
-    if fetch https://dl.google.com/android/repository/platform-35_r02.zip "$WORK/platform.zip" \
-        0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0 &&
-        unzip -qo "$WORK/platform.zip" 'android-35/android.jar' -d "$WORK"; then
-        rm -f "$WORK/platform.zip"
-    else
-        echo "No android.jar: using the phone's framework"
-        JAR=/system/framework/framework-res.apk
-    fi
-fi
-$AAPT2 link -o "$APK/base.apk" -I "$JAR" --manifest "$HERE/AndroidManifest.xml"
-LIB_ARGS=()
-case "$JAR" in *.jar) LIB_ARGS=(--lib "$JAR") ;; esac
-$D8 --release --min-api 29 "${LIB_ARGS[@]}" --output "$APK" "$SDL/aar/classes.jar"
-(cd "$APK" && zip -q base.apk classes.dex lib/arm64-v8a/*.so)
+python3 "$HERE/manifest.py" "$HERE/AndroidManifest.xml" "$APK/AndroidManifest.xml"
+$D8 --release --min-api 29 --output "$APK" "$SDL/aar/classes.jar"
+(cd "$APK" && zip -q base.apk AndroidManifest.xml classes.dex lib/arm64-v8a/*.so)
 
 say "7/7 Signing"
 KEY=$WORK/debug.keystore   # made here, kept, so that a newer APK installs over the older one
