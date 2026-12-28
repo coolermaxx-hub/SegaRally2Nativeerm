@@ -13,3 +13,7 @@ game's own shaders (ray tracing off), draws a made-up scene with them and shows 
 It is built on the phone, in Termux: `bash android/stage1/build.sh`
 
 No file of the Windows game is changed by it.
+
+`stage1/sdl3-java.dex` is the Java part of SDL 3.4.18 (`classes.jar` in the official `SDL3-devel-3.4.18-android.zip`;
+zlib license, see https://github.com/libsdl-org/SDL/blob/release-3.4.18/LICENSE.txt), converted with
+`d8 --release --min-api 29`. It has nothing of the game. It is here because Termux's Java does not run on some phones.
