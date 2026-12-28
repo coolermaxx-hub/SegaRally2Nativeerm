@@ -4,7 +4,7 @@
 # The game's code and ROM are not used. Do not share the APK (LICENSE).
 #
 # The tools can be named by environment variables, to try the script on a PC:
-# CC CXX GLSLANG D8 APKSIGNER LIBCXX SR2_WORK
+# CC CXX GLSLANG D8 APKSIGNER KEYTOOL LIBCXX SR2_WORK
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -24,18 +24,35 @@ if [ "$IN_TERMUX" = 1 ]; then
     say "1/7 Tools (the first time: about 250 MB to download, 1 GB on the phone)"
     # Only what is missing, so running this again is quick
     missing=()
-    for t in clang:clang cmake:cmake ninja:ninja d8:d8 apksigner:apksigner keytool:openjdk-21 curl:curl unzip:unzip zip:zip python3:python; do
+    for t in clang:clang cmake:cmake ninja:ninja curl:curl unzip:unzip zip:zip python3:python; do
         command -v "${t%%:*}" >/dev/null || missing+=("${t##*:}")
     done
+    # The Java tools by file, not by name: a phone can have other programs called java, d8 or apksigner,
+    # which run on Android's own Java and crash
+    JDK=$PREFIX/lib/jvm/java-21-openjdk/bin
+    [ -x "$JDK/java" ] && [ -x "$JDK/keytool" ] || missing+=(openjdk-21)
     if [ ${#missing[@]} -gt 0 ]; then
         pkg install -y "${missing[@]}"
     fi
+    # Copies of our own, so nothing already in Termux is replaced
+    JARS=$WORK/tools$PREFIX/share/java
+    if [ ! -f "$JARS/d8.jar" ] || [ ! -f "$JARS/apksigner.jar" ]; then
+        mkdir -p "$WORK/tools"
+        (cd "$WORK/tools" && apt-get download d8 apksigner)
+        for deb in "$WORK"/tools/*.deb; do dpkg -x "$deb" "$WORK/tools"; done
+        ls "$JARS/d8.jar" "$JARS/apksigner.jar"
+    fi
+    D8="$JDK/java -cp $JARS/d8.jar com.android.tools.r8.D8"
+    APKSIGNER="$JDK/java -jar $JARS/apksigner.jar"
+    KEYTOOL=$JDK/keytool
+    "$JDK/java" -version 2>&1 | sed -n 1p
 fi
 
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
 D8=${D8:-d8}
 APKSIGNER=${APKSIGNER:-apksigner}
+KEYTOOL=${KEYTOOL:-keytool}
 LIBCXX=${LIBCXX:-${PREFIX:-/usr}/lib/libc++_shared.so}
 # Four at a time: Android closes programs that take too much of the phone
 JOBS=${JOBS:-4}
@@ -99,7 +116,7 @@ $D8 --release --min-api 29 --output "$APK" "$SDL/aar/classes.jar"
 say "7/7 Signing"
 KEY=$WORK/debug.keystore   # made here, kept, so that a newer APK installs over the older one
 if [ ! -f "$KEY" ]; then
-    keytool -genkeypair -keystore "$KEY" -storepass android -keypass android -alias sr2 -keyalg RSA -keysize 2048 \
+    "$KEYTOOL" -genkeypair -keystore "$KEY" -storepass android -keypass android -alias sr2 -keyalg RSA -keysize 2048 \
         -validity 10000 -dname "CN=SR2 phone test"
 fi
 OUT=$WORK/sr2-stage1.apk
