@@ -51,7 +51,8 @@ def main(folder, out, *items):
     with zipfile.ZipFile(unsigned, "w", zipfile.ZIP_DEFLATED) as z:
         for item in items:
             name, file = item.split("=", 1)
-            z.write(file, name)
+            # (the game's data as it is: read faster, and it hardly shrinks)
+            z.write(file, name, zipfile.ZIP_STORED if name.startswith("assets/") else zipfile.ZIP_DEFLATED)
     with open(unsigned, "rb") as f:
         data = f.read()
     end = len(data) - 22  # the zip's end record, with no comment

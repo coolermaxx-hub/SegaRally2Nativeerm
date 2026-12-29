@@ -22,37 +22,38 @@ RUNTIME = ("runtime game_hooks eeprom inputs jtag link_board scsi53c810 drive_bo
            "disk_writer scene_record").split()
 SOURCES = ([f"src/runtime/{n}.cpp" for n in RUNTIME]
            + [f"src/audio/{n}.cpp" for n in "audio_stream dsb2 scsp sound_board".split()]
-           + [f"src/video/{n}.cpp" for n in "tilegen r3d_state r3d_dust text_hd sky_pack".split()]
-           + ["android/stage2/headless.cpp", "android/stage2/stubs.cpp"])
+           + [f"src/video/{n}.cpp" for n in "tilegen r3d_state r3d_dust text_hd sky_pack".split()])
 FRAMES = 3600   # about a minute of the game
 
 
-def main():
-    os.chdir(os.path.abspath(sys.argv[1]))
-    gen = os.environ.get("SR2_GEN", "build/gen")
-    out = "build/stage2"
-    os.makedirs(out + "/musashi", exist_ok=True)
-    os.makedirs("out", exist_ok=True)
-    cc = os.environ.get("CC", "clang")
-    cxx = os.environ.get("CXX", "clang++")
-    host = os.environ.get("HOSTCC", cc)   # (another one to try the build away from the phone)
+OUT = "build/stage2"
 
-    print("\n== Building the game's surroundings (a few minutes the first time)", flush=True)
-    m68kmake = out + "/m68kmake"
-    if not os.path.exists(out + "/musashi/m68kops.c"):
+
+def tools():
+    cc = os.environ.get("CC", "clang")
+    return cc, os.environ.get("CXX", "clang++"), os.environ.get("HOSTCC", cc)   # (the last to try this on a PC)
+
+
+def build(sources, more_flags={}, more_headers=()):
+    """The objects of these sources and of the sound board's two processors, compiled where needed"""
+    gen = os.environ.get("SR2_GEN", "build/gen")
+    cc, cxx, host = tools()
+    os.makedirs(OUT + "/musashi", exist_ok=True)
+    os.makedirs("out", exist_ok=True)
+    m68kmake = OUT + "/m68kmake"
+    if not os.path.exists(OUT + "/musashi/m68kops.c"):
         subprocess.run([host, "-O1", "-w", "third_party/musashi/m68kmake.c", "-o", m68kmake], check=True)
-        subprocess.run([os.path.abspath(m68kmake), out + "/musashi/", "third_party/musashi/m68k_in.c"],
+        subprocess.run([os.path.abspath(m68kmake), OUT + "/musashi/", "third_party/musashi/m68k_in.c"],
                        check=True, stdout=subprocess.DEVNULL)
 
-    includes = ["-Iandroid/compat", "-Isrc/runtime", "-I" + gen, "-Ithird_party/vulkan-headers/include",
+    includes = ["-Iandroid/compat", "-Isrc/runtime", "-Isrc/video", "-I" + gen, "-Ithird_party/vulkan-headers/include",
                 "-Ithird_party/volk", "-Ithird_party/minimp3", "-Ithird_party/musashi", "-Ithird_party/z80",
-                f"-I{out}/musashi"]
+                f"-I{OUT}/musashi"]
     # -fsigned-char: char is signed on PCs, not on phones
-    common = ["-O2", "-w", "-ffp-contract=off", "-fno-strict-aliasing", "-fwrapv", "-fsigned-char",
+    common = ["-O2", "-w", "-fPIC", "-ffp-contract=off", "-fno-strict-aliasing", "-fwrapv", "-fsigned-char",
               "-fno-caret-diagnostics"]
     c_sources = ["third_party/musashi/m68kcpu.c", "third_party/musashi/m68kdasm.c",
-                 "third_party/musashi/softfloat/softfloat.c", f"{out}/musashi/m68kops.c", "third_party/z80/z80.c"]
-    sources = SOURCES + c_sources
+                 "third_party/musashi/softfloat/softfloat.c", f"{OUT}/musashi/m68kops.c", "third_party/z80/z80.c"]
     # Compiled again only when something it is made from changed
     base = hashlib.sha256()
     for header in sorted(glob.glob("src/**/*.h", recursive=True) + glob.glob("android/compat/*.h")
@@ -60,14 +61,19 @@ def main():
         with open(header, "rb") as f:
             base.update(f.read())
     objects, todo = [], []
-    for source in sources:
+    for source in [*sources, *c_sources]:
         cpp = source.endswith(".cpp")
         flags = (["-std=c++20"] if cpp else []) + common + includes
         key = base.copy()
+        if source in more_flags:   # (the app's own files: what they need besides)
+            flags = flags + more_flags[source]
+            for header in more_headers:
+                with open(header, "rb") as f:
+                    key.update(f.read())
         key.update(" ".join(flags).encode())
         with open(source, "rb") as f:
             key.update(f.read())
-        obj = f"{out}/{os.path.basename(source)}-{key.hexdigest()[:12]}.o"
+        obj = f"{OUT}/{os.path.basename(source)}-{key.hexdigest()[:12]}.o"
         objects.append(obj)
         if not os.path.exists(obj):
             todo.append((source, obj, flags, cxx if cpp else cc))
@@ -80,8 +86,11 @@ def main():
             if code != 0:
                 pool.shutdown(cancel_futures=True)
                 stop(f"{name} did not compile. Paste this:\n  " + "\n  ".join(errors[:8] or [f"code {code}"]))
+    return objects + game_objects(gen)
 
-    # The game's code, as check.py left it: the newest object of each file
+
+def game_objects(gen):
+    """The game's code, as check.py left it: the newest object of each file"""
     game = []
     for name in sorted(n[:-4] for n in os.listdir(gen) if n.endswith(".cpp")):
         found = [f"build/stage2-obj/{f}" for f in os.listdir("build/stage2-obj")
@@ -89,12 +98,21 @@ def main():
         if not found:
             stop(f"{name} is not compiled")
         game.append(max(found, key=os.path.getmtime))
+    return game
 
-    program = out + "/headless"
-    link = [cxx, *objects, *game, "-o", program, "-pthread", *os.environ.get("LDFLAGS", "").split()]
-    result = subprocess.run(link, capture_output=True, text=True)
+
+def link(arguments):
+    result = subprocess.run([tools()[1], *arguments, *os.environ.get("LDFLAGS", "").split()], capture_output=True, text=True)
     if result.returncode != 0:
         stop("linking failed:\n  " + "\n  ".join(safe(line) for line in result.stderr.splitlines()[:15]))
+
+
+def main():
+    os.chdir(os.path.abspath(sys.argv[1]))
+    print("\n== Building the game's surroundings (a few minutes the first time)", flush=True)
+    objects = build(SOURCES + ["android/stage2/headless.cpp", "android/stage2/stubs.cpp"])
+    program = OUT + "/headless"
+    link([*objects, "-o", program, "-pthread"])
     if os.environ.get("SR2_BUILD_ONLY"):
         return
 

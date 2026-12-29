@@ -8,24 +8,35 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 using BOOL = int;
-using DWORD = uint32_t;
+using DWORD = unsigned long;   // (as volk.h declares the types it needs)
 using UINT = uint32_t;
 using LONG = int32_t;
 using LONGLONG = long long;
 using ULONGLONG = unsigned long long;
 using LPVOID = void*;
 using HANDLE = void*;
+using HWND = struct HWND__*;   // (the app's window: an SDL_Window)
+using HINSTANCE = struct HINSTANCE__*;
+using HMONITOR = struct HMONITOR__*;
+using LPCWSTR = const wchar_t*;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using LRESULT = intptr_t;
+struct RECT { LONG left, top, right, bottom; };
+struct WINDOWPLACEMENT { UINT length; };
 #define WINAPI
+#define CALLBACK
 #define TRUE 1
 #define FALSE 0
 #define INFINITE 0xFFFFFFFFu
 
 union LARGE_INTEGER {
     struct {
-        DWORD LowPart;
+        uint32_t LowPart;
         LONG HighPart;
     };
     LONGLONG QuadPart;
@@ -41,6 +52,12 @@ inline BOOL QueryPerformanceCounter(LARGE_INTEGER* c) { c->QuadPart = LONGLONG(s
 inline ULONGLONG GetTickCount64() { return sr2_monotonic_ns() / 1000000u; }
 inline void Sleep(DWORD ms) { usleep(useconds_t(ms) * 1000u); }
 inline BOOL CreateDirectoryA(const char* path, void*) { return mkdir(path, 0755) == 0; }
+#define MOVEFILE_REPLACE_EXISTING 1
+inline BOOL MoveFileExA(const char* from, const char* to, DWORD) { return rename(from, to) == 0; }
+inline BOOL IsWindowVisible(HWND) { return TRUE; }
+#define THREAD_PRIORITY_BELOW_NORMAL (-1)
+inline HANDLE GetCurrentThread() { return nullptr; }
+inline BOOL SetThreadPriority(HANDLE, int) { return TRUE; }
 #define ExitProcess(code) (_Exit(int(code)))
 #define _environ environ
 #define localtime_s(out, in) localtime_r((in), (out))
