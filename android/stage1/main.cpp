@@ -127,7 +127,7 @@ constexpr uint32_t SKY_W = BACK_W, SKY_H = SCREEN_H + 2;     // TileGen::SKY_COO
 constexpr uint32_t CELLS_W = SCREEN_W / 8 * 4, CELLS_H = 49; // TextHD::ROW_TEXELS, ROWS
 constexpr uint32_t PICTURE_SLOTS = 256;                      // Pack2D::MAX_SLOTS
 constexpr uint32_t TEXTURE_SLOTS = 4096;                     // TexturePack::MAX_SLOTS
-constexpr uint32_t SHADOW_SIZE = 4096;
+constexpr uint32_t SHADOW_SIZE = 4096;                       // the game's; a preset can ask for less
 constexpr VkFormat DEPTH_STENCIL = VK_FORMAT_D32_SFLOAT_S8_UINT;
 constexpr VkFormat HDR = VK_FORMAT_R16G16B16A16_SFLOAT, RGBA8 = VK_FORMAT_R8G8B8A8_UNORM, BGRA8 = VK_FORMAT_B8G8R8A8_UNORM;
 
@@ -165,12 +165,18 @@ struct Image {
 };
 
 // What is drawn, from the game's defaults to a light version
-struct Preset { const char* name; int msaa; float scale; bool ao, bloom; };
+// output: the size of the swapchain's images, which Android enlarges to the screen; scale: of the 3D in them
+struct Preset { const char* name; int msaa; float scale; bool ao, bloom; float aniso; uint32_t shadow; float output; };
 const Preset PRESETS[] = {
-    {"FULL    100% 4xMSAA AO BLOOM", 4, 1.0f, true, true},
-    {"NO MSAA 100%        AO BLOOM", 1, 1.0f, true, true},
-    {"LIGHT    67%        -  -    ", 1, 0.67f, false, false},
+    {"1 PC PICTURE   (4xMSAA)", 4, 1.0f, true, true, 8, SHADOW_SIZE, 1.0f},
+    {"2 NO MSAA", 1, 1.0f, true, true, 8, SHADOW_SIZE, 1.0f},
+    {"3 SMALL SHADOWS", 1, 1.0f, true, true, 8, 1024, 1.0f},
+    {"4 LIGHT  (67% size)", 1, 1.0f, false, false, 1, 2048, 0.67f},
+    {"5 LOWEST (50% size)", 1, 1.0f, false, false, 0, 1024, 0.5f},
 };
+// The parts of a frame timed on their own (Device::mark, at the end of each)
+enum Stage { T_TEXT, T_SHADOWS, T_WORLD, T_AO, T_GLASS, T_BLOOM, T_EXPOSURE, T_FINAL, STAGES };
+const char* const STAGE_NAMES[STAGES] = {"text", "shadows", "world", "AO", "glass", "bloom", "exposure", "final"};
 constexpr int PRESET_COUNT = int(std::size(PRESETS));
 
 // ---- The device (vk_presenter.cpp) ----------------------------------------------
@@ -194,7 +200,8 @@ struct Device {
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
     bool queries_pending = false;
-    double gpu_ms = -1;
+    double gpu_ms = -1, stage_ms[STAGES] = {};
+    float output = 1;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent{};
@@ -204,6 +211,9 @@ struct Device {
     bool stale = false, surface_lost = false, told_swapchain = false;
 
     void init(SDL_Window* w);
+    void mark(VkCommandBuffer c, Stage s) {
+        if (queries) vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, uint32_t(s) + 1);
+    }
     void choose_gpu();
     void make_device();
     bool make_surface();
@@ -267,7 +277,7 @@ void Device::init(SDL_Window* w) {
     if (timestamp_bits) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = 2;
+        qi.queryCount = STAGES + 1;
         need(vkCreateQueryPool(dev, &qi, nullptr, &queries), "vkCreateQueryPool");
     }
     say("Step: swapchain");
@@ -447,6 +457,9 @@ bool Device::make_swapchain() {
         size = {uint32_t(w), uint32_t(h)};
     }
     if (!size.width || !size.height) return false;
+    // Android takes images smaller than the screen and enlarges them; elsewhere the limits below stop it
+    size.width = std::clamp(uint32_t(float(size.width) * output + 0.5f), caps.minImageExtent.width, std::max(caps.minImageExtent.width, caps.maxImageExtent.width));
+    size.height = std::clamp(uint32_t(float(size.height) * output + 0.5f), caps.minImageExtent.height, std::max(caps.minImageExtent.height, caps.maxImageExtent.height));
     uint32_t fn = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &fn, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(fn);
@@ -568,10 +581,11 @@ bool Device::frame(const std::function<void(VkCommandBuffer, VkImageView)>& reco
     }
     need(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5'000'000'000ull), "the GPU did not finish a frame in 5 s: vkWaitForFences");
     if (queries_pending) {
-        uint64_t t[2] = {};
-        if (vkGetQueryPoolResults(dev, queries, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        uint64_t t[STAGES + 1] = {};
+        if (vkGetQueryPoolResults(dev, queries, 0, STAGES + 1, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             uint64_t mask = timestamp_bits >= 64 ? ~0ull : (1ull << timestamp_bits) - 1;
-            gpu_ms = double((t[1] - t[0]) & mask) * props.limits.timestampPeriod * 1e-6;
+            gpu_ms = double((t[STAGES] - t[0]) & mask) * props.limits.timestampPeriod * 1e-6;
+            for (int i = 0; i < STAGES; i++) stage_ms[i] = t[i + 1] > t[i] ? double(t[i + 1] - t[i]) * props.limits.timestampPeriod * 1e-6 : 0;
         }
         queries_pending = false;
     }
@@ -586,16 +600,13 @@ bool Device::frame(const std::function<void(VkCommandBuffer, VkImageView)>& reco
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     need(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
     if (queries) {
-        vkCmdResetQueryPool(cmd, queries, 0, 2);
+        vkCmdResetQueryPool(cmd, queries, 0, STAGES + 1);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
     }
     barrier(cmd, images[index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     record(cmd, views[index]);
     barrier(cmd, images[index], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (queries) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
-        queries_pending = true;
-    }
+    queries_pending = queries != VK_NULL_HANDLE;
     need(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -875,7 +886,7 @@ void Renderer::init(Device& d, const Preset& p) {
     make_image(front, SCREEN_W, SCREEN_H, BGRA8, sampled);
     make_image(text_cells, CELLS_W, CELLS_H, BGRA8, sampled);
     make_image(sky_coords, SKY_W, SKY_H, BGRA8, sampled);
-    make_image(shadow_map, SHADOW_SIZE, SHADOW_SIZE, VK_FORMAT_D32_SFLOAT,
+    make_image(shadow_map, preset.shadow, preset.shadow, VK_FORMAT_D32_SFLOAT,
                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     make_image(exposure, 1, 1, VK_FORMAT_R16_SFLOAT, target);
     make_image(blank_color, 1, 1, RGBA8, sampled);
@@ -1325,6 +1336,7 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     c.imageExtent = {SCREEN_W, SCREEN_H, 1};
     vkCmdCopyBufferToImage(cmd, front_staging.buffer, front.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     to(cmd, front, READ);
+    vk->mark(cmd, T_TEXT);
 
     // record_shadows: the world drawn from the sun, depth only
     shadow_map.layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1336,7 +1348,7 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     sd.loadOp = CLEAR;
     sd.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo sr{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    sr.renderArea = {{0, 0}, {SHADOW_SIZE, SHADOW_SIZE}};
+    sr.renderArea = {{0, 0}, {preset.shadow, preset.shadow}};
     sr.layerCount = 1;
     sr.colorAttachmentCount = 1;
     sr.pColorAttachments = &none;
@@ -1345,18 +1357,19 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertices.buffer, &zero);
     sets(r3d_pl, r3d_set, aux_shadow);
     vkCmdBindPipeline(cmd, GFX, shadow);
-    area(cmd, SHADOW_SIZE, SHADOW_SIZE);
+    area(cmd, preset.shadow, preset.shadow);
     ViewportPush sp{};
     memcpy(sp.proj, atm.shadow_matrix, 64);
     for (int i = 0; i < 3; i++) sp.sun[i] = atm.axes[4 + i];
     sp.fog_color[1] = 35.0f;
     sp.fog_color[3] = -1.0f;
     sp.params[3] = sp.quality[0] = sp.quality[3] = 1.0f;
-    sp.quality[1] = 8;
+    sp.quality[1] = preset.aniso;
     vkCmdPushConstants(cmd, r3d_pl, both, 0, sizeof(sp), &sp);
     vkCmdDraw(cmd, opaque_count, 1, 0, 0);
     vkCmdEndRendering(cmd);
     to(cmd, shadow_map, READ);
+    vk->mark(cmd, T_SHADOWS);
 
     // record_world: opaque surfaces, the occlusion, see-through ones
     for (Image* i : {&color, &color_ms, &depth, &glow, &glow_ms}) i->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1411,10 +1424,12 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     vp.params[2] = -0.15f;           // fog start
     vp.params[3] = vp.quality[2] = vp.quality[3] = 1.0f;
     vp.quality[0] = float(samples);
-    vp.quality[1] = 8;               // anisotropic taps: the game's default
+    vp.quality[1] = preset.aniso;    // anisotropic taps: 8 is the game's default, 0 the arcade look
     vkCmdPushConstants(cmd, r3d_pl, both, 0, sizeof(vp), &vp);
     vkCmdDraw(cmd, opaque_count, 1, 0, 0);
     vkCmdEndRendering(cmd);
+
+    vk->mark(cmd, T_WORLD);
 
     // record_world_depth
     if (!msaa) {
@@ -1444,6 +1459,7 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
         pass(ao_apply, msaa ? color_ms : color, LOAD);
         pass(ao_apply_glow, msaa ? glow_ms : glow, LOAD);
     }
+    vk->mark(cmd, T_AO);
     cas[0].loadOp = cas[2].loadOp = da.loadOp = LOAD;
     da.resolveMode = VK_RESOLVE_MODE_NONE;
     da.resolveImageView = VK_NULL_HANDLE;
@@ -1471,6 +1487,7 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     vkCmdEndRendering(cmd);
     to(cmd, color, READ);
     to(cmd, glow, READ);
+    vk->mark(cmd, T_GLASS);
 
     const VkExtent2D ext = vk->extent;
     const float aspect = float(ext.width) / float(ext.height), view_w = std::max(SCREEN_H * aspect, float(SCREEN_W));
@@ -1533,12 +1550,14 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     } else {   // bound, though not read
         for (Image* i : {&bloom_a, &bloom_c, &diff_a}) to(cmd, *i, READ);
     }
+    vk->mark(cmd, T_BLOOM);
     screen_pass(cmd, exposure, LOAD, [&] {   // record_exposure
         ComposePush ep = pc;
         ep.sky[3] = 2;                      // measure mode
         composing(measure, fx_measure, ep);
     });
     to(cmd, exposure, READ);
+    vk->mark(cmd, T_EXPOSURE);
 
     VkRenderingAttachmentInfo ta{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};   // record_compose
     ta.imageView = target;
@@ -1554,6 +1573,7 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     area(cmd, ext.width, ext.height);
     composing(compose, fx_set, pc);
     vkCmdEndRendering(cmd);
+    vk->mark(cmd, T_FINAL);
 }
 
 void Renderer::shutdown() {
@@ -1688,8 +1708,8 @@ struct Scene {
             u.shadow_matrix[12 + i] = offset[i] - dot(rows[i], mid);
         }
         u.shadow_matrix[15] = 1;
-        const float texel = 2 * range / SHADOW_SIZE;
-        u.shadow[0] = 0.8f, u.shadow[1] = 1.0f / SHADOW_SIZE, u.shadow[2] = 2.5f * texel, u.shadow[3] = 1.5f * texel / depth;
+        const float texel = 2 * range / float(r.preset.shadow);
+        u.shadow[0] = 0.8f, u.shadow[1] = 1.0f / float(r.preset.shadow), u.shadow[2] = 2.5f * texel, u.shadow[3] = 1.5f * texel / depth;
         u.soft[0] = 2, u.soft[1] = 2, u.soft[2] = 1;
         u.sunlight[0] = 1.1f, u.sunlight[1] = 0.9f, u.sunlight[2] = 0.6f;
     }
@@ -1741,7 +1761,12 @@ struct Panel {   // text into the game's 2D layer (BGRA, premultiplied)
 
 const SDL_Color PLAIN{255, 255, 255, 255}, GREEN{120, 255, 120, 255}, YELLOW{255, 230, 90, 255}, RED{255, 110, 110, 255};
 
-bool copy_report() { return SDL_SetClipboardText(("SR2 phone test, stage 1\n" + joined()).c_str()); }
+bool copy_report() {   // without the steps: they matter only after a crash, which has its own page
+    std::string text = "SR2 phone test, stage 1, version 2\n";
+    for (auto& l : g_log)
+        if (l.compare(0, 5, "Step:") && l.compare(0, 9, "Pipelines") && l.compare(0, 9, "30 frames")) text += l + "\n";
+    return SDL_SetClipboardText(text.c_str());
+}
 
 // Without Vulkan: a page of text. True: a tap in the lower half (go on), if there is somewhere to go
 bool text_page(const char* title, const std::vector<std::string>& lines, const char* go_on) {
@@ -1794,6 +1819,7 @@ bool text_page(const char* title, const std::vector<std::string>& lines, const c
 // ---- The test ------------------------------------------------------------------------
 
 struct Result { bool done = false; double fps = 0, worst = 0, gpu = 0, cpu = 0; };
+constexpr double WARM_UP = 1.5, MEASURE = 6.0;
 
 void run_test(Device& vk, Renderer& ren) {
     SDL_Window* win = SDL_CreateWindow("SR2 phone test", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
@@ -1808,20 +1834,27 @@ void run_test(Device& vk, Renderer& ren) {
     ren.init(vk, PRESETS[current]);
     say("Step: first frame");
 
-    const double WARM_UP = 1.5, MEASURE = 6.0;
     double start = seconds(), begin = start, last = start, shown = 0, fps_now = 0, copied_at = 0;
     double sum_gpu = 0, sum_cpu = 0, worst = 0, recent = start;
-    int frames = 0, recent_frames = 0, total = 0;
+    double sum_stage[STAGES] = {};
+    int frames = 0, gpu_frames = 0, recent_frames = 0, total = 0;
+    auto restart = [&] {   // the measuring, from now
+        begin = last = recent = seconds();
+        frames = gpu_frames = recent_frames = 0;
+        sum_gpu = sum_cpu = worst = 0;
+        std::fill(std::begin(sum_stage), std::end(sum_stage), 0.0);
+    };
     VkExtent2D made_for = vk.extent;
     for (bool open = true; open;) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT || (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_AC_BACK || e.key.key == SDLK_ESCAPE))) open = false;
             if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) vk.stale = true;
-            if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) vk.surface_lost = true, begin = last = recent = seconds(), frames = recent_frames = 0, sum_gpu = sum_cpu = worst = 0;
+            if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) vk.surface_lost = true, restart();
             if (e.type == SDL_EVENT_FINGER_DOWN) {
+                if (automatic) continue;   // (copying opens a notice of Android's, in the middle of the test)
                 if (e.tfinger.x < 0.5f) copied = copy_report(), copied_at = seconds();
-                else if (!automatic) current = (current + 1) % PRESET_COUNT, change = true;
+                else current = (current + 1) % PRESET_COUNT, change = true;
             }
         }
         if (!open) break;
@@ -1830,11 +1863,14 @@ void run_test(Device& vk, Renderer& ren) {
             set_state("starting");
             say("--- %s", PRESETS[current].name);
             ren.shutdown();
+            vk.output = PRESETS[current].output;
+            vk.stale = !vk.make_swapchain();
+            vk.gpu_ms = -1;
+            vk.queries_pending = false;
             ren.init(vk, PRESETS[current]);
             made_for = vk.extent;
-            begin = last = recent = seconds();
-            frames = recent_frames = total = 0;
-            sum_gpu = sum_cpu = worst = 0;
+            total = 0;
+            restart();
         }
         if (made_for.width != vk.extent.width || made_for.height != vk.extent.height) {
             vkDeviceWaitIdle(vk.dev);
@@ -1868,8 +1904,8 @@ void run_test(Device& vk, Renderer& ren) {
             } 
             panel.line(PLAIN, " ");
             if (copied && now - copied_at < 4) panel.line(GREEN, "COPIED. Now paste it to Claude.");
-            else if (automatic) panel.line(YELLOW, "Please wait about 25 seconds...");
-            else panel.line(YELLOW, "Tap LEFT: copy the report   Tap RIGHT: next line");
+            else if (automatic) panel.line(YELLOW, "PLEASE WAIT: test %d of %d. Do not touch yet.", current + 1, PRESET_COUNT);
+            else panel.line(GREEN, "FINISHED. Tap LEFT: copy the report");
             SDL_RenderPresent(panel.draw);
         }
 
@@ -1890,21 +1926,37 @@ void run_test(Device& vk, Renderer& ren) {
         now = seconds();
         const double ms = (now - last) * 1000;
         last = now;
-        if (++total == 30) {
+        // The time starts at the first picture, and again after a pause: another app, the clipboard...
+        if (++total == 1 || ms > 5000) {
+            restart();
+            continue;
+        }
+        if (total == 30) {
             set_state("ok");
             say("30 frames drawn");
         }
         if (++recent_frames && now - recent > 0.5) fps_now = recent_frames / (now - recent), recent = now, recent_frames = 0;
         if (now - begin > WARM_UP) {
             frames++;
-            sum_gpu += vk.gpu_ms;
+            if (vk.gpu_ms >= 0) {
+                gpu_frames++;
+                sum_gpu += vk.gpu_ms;
+                for (int i = 0; i < STAGES; i++) sum_stage[i] += vk.stage_ms[i];
+            }
             sum_cpu += cpu;
             worst = std::max(worst, ms);
         }
         Result& r = results[current];
-        if (!r.done && now - begin > WARM_UP + MEASURE) {
-            r = {true, frames / (now - begin - WARM_UP), worst, sum_gpu / frames, sum_cpu / frames};
-            say("RESULT %s: %.1f FPS, GPU %.1f ms, CPU %.1f ms, worst frame %.1f ms, 3D %ux%u", PRESETS[current].name, r.fps, r.gpu, r.cpu, r.worst, ren.w, ren.h);
+        if (!r.done && frames > 1 && now - begin > WARM_UP + MEASURE) {
+            r = {true, frames / (now - begin - WARM_UP), worst, gpu_frames ? sum_gpu / gpu_frames : -1, sum_cpu / frames};
+            say("RESULT %s: %.1f FPS, GPU %.1f ms, CPU %.1f ms, worst %.1f ms, picture %ux%u", PRESETS[current].name, r.fps, r.gpu, r.cpu, r.worst, ren.w, ren.h);
+            std::string parts = "   ms:";
+            for (int i = 0; i < STAGES && gpu_frames; i++) {
+                char part[48];
+                snprintf(part, sizeof(part), " %s %.1f", STAGE_NAMES[i], sum_stage[i] / gpu_frames);
+                parts += part;
+            }
+            say("%s", parts.c_str());
             if (automatic) {
                 current = (current + 1) % PRESET_COUNT;
                 change = true;
