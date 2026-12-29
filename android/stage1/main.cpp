@@ -1877,6 +1877,7 @@ constexpr double WARM_UP = 1.5, MEASURE = 6.0;
 void run_test(Device& vk, Renderer& ren) {
     SDL_Window* win = SDL_CreateWindow("SR2 phone test", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
     if (!win) fail("SDL_CreateWindow (Vulkan): %s", SDL_GetError());
+    vk.output = PRESETS[0].output;   // the first test's picture size too
     vk.init(win);
     Panel panel;
     panel.init();
