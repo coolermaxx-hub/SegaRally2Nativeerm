@@ -24,3 +24,9 @@ The picture is the same. The app compares both, then runs a demo at the sharpest
 `stage1/sdl3-java.dex` is the Java part of SDL 3.4.18 (`classes.jar` in the official `SDL3-devel-3.4.18-android.zip`;
 zlib license, see https://github.com/libsdl-org/SDL/blob/release-3.4.18/LICENSE.txt), converted with
 `d8 --release --min-api 29`. It has nothing of the game. It is here because Termux's Java does not run on some phones.
+
+## Stage 2: the game itself (started)
+
+First step, `bash android/stage2/check.sh`: it turns your own `srally2.zip` (in the phone's Downloads) into C++ and
+compiles it, to see whether the phone can. It does not start the game. Everything it makes is in `data/`, `build/`
+and `out/`, which git ignores: **never commit or send them**.

@@ -7,6 +7,15 @@
 #include <cstring>
 #ifdef _WIN32
 #include <intrin.h>   // _BitScanReverse: MSVC knows it without this, clang for Windows does not
+#else
+// Android port: the same three by clang's own names
+static inline unsigned long _byteswap_ulong(unsigned long v) { return __builtin_bswap32(static_cast<unsigned int>(v)); }
+static inline unsigned short _byteswap_ushort(unsigned short v) { return __builtin_bswap16(v); }
+static inline unsigned char _BitScanReverse(unsigned long* i, unsigned long v) {
+    if (!static_cast<unsigned int>(v)) return 0;
+    *i = static_cast<unsigned long>(31 - __builtin_clz(static_cast<unsigned int>(v)));
+    return 1;
+}
 #endif
 
 union FPR {
