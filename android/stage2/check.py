@@ -37,12 +37,12 @@ def safe(text):
     return re.sub(r"(fn_|L_|0x)[0-9A-Fa-f]{4,}|\b[0-9A-F]{8}\b", lambda m: (m[1] or "") + "X", text)[:200]
 
 
-def compile_one(source, obj, flags):
+def compile_one(source, obj, flags, compiler=None):
     """(seconds, peak MB, return code, error lines)"""
     log = obj + ".log"
     start = time.time()
     with open(log, "wb") as out:
-        p = subprocess.Popen([os.environ.get("CXX", "clang++"), *flags, "-c", source, "-o", obj + ".part"],
+        p = subprocess.Popen([compiler or os.environ.get("CXX", "clang++"), *flags, "-c", source, "-o", obj + ".part"],
                              stdout=out, stderr=out)
         _, status, used = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)

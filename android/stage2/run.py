@@ -6,14 +6,17 @@ usage: run.py PROJECT_FOLDER   (after check.py, which compiled the game's code)
 The summary at the end is safe to paste: speeds and messages with the game's
 addresses hidden. The full log (out/headless.log) stays on the phone.
 """
+import glob
+import hashlib
 import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
-from check import compile_one, safe, stop  # noqa: E402
+from check import JOBS, compile_one, safe, stop  # noqa: E402
 
 RUNTIME = ("runtime game_hooks eeprom inputs jtag link_board scsi53c810 drive_board ffb_model stats options "
            "disk_writer scene_record").split()
@@ -44,22 +47,39 @@ def main():
     includes = ["-Iandroid/compat", "-Isrc/runtime", "-I" + gen, "-Ithird_party/vulkan-headers/include",
                 "-Ithird_party/volk", "-Ithird_party/minimp3", "-Ithird_party/musashi", "-Ithird_party/z80",
                 f"-I{out}/musashi"]
-    common = ["-O2", "-w", "-ffp-contract=off", "-fno-strict-aliasing", "-fwrapv", "-fno-caret-diagnostics"]
+    # -fsigned-char: char is signed on PCs, not on phones
+    common = ["-O2", "-w", "-ffp-contract=off", "-fno-strict-aliasing", "-fwrapv", "-fsigned-char",
+              "-fno-caret-diagnostics"]
     c_sources = ["third_party/musashi/m68kcpu.c", "third_party/musashi/m68kdasm.c",
                  "third_party/musashi/softfloat/softfloat.c", f"{out}/musashi/m68kops.c", "third_party/z80/z80.c"]
-    objects = []
-    for n, source in enumerate(SOURCES + c_sources, 1):
-        obj = f"{out}/{os.path.basename(source)}.o"
-        compiler = ["-std=c++20"] if source.endswith(".cpp") else []
-        flags = compiler + common + includes
-        os.environ["CXX"] = cxx if source.endswith(".cpp") else cc   # (compile_one takes its compiler there)
-        _, _, code, errors = compile_one(source, obj, flags)
-        print(f"  {n}/{len(SOURCES) + len(c_sources)}  {os.path.basename(source)}  {'ok' if code == 0 else 'FAILED'}",
-              flush=True)
-        if code != 0:
-            stop(f"{source} did not compile:\n  " + "\n  ".join(errors[:5]))
+    sources = SOURCES + c_sources
+    # Compiled again only when something it is made from changed
+    base = hashlib.sha256()
+    for header in sorted(glob.glob("src/**/*.h", recursive=True) + glob.glob("android/compat/*.h")
+                         + glob.glob("third_party/musashi/*.[ch]") + [gen + "/fns.h"]):
+        with open(header, "rb") as f:
+            base.update(f.read())
+    objects, todo = [], []
+    for source in sources:
+        cpp = source.endswith(".cpp")
+        flags = (["-std=c++20"] if cpp else []) + common + includes
+        key = base.copy()
+        key.update(" ".join(flags).encode())
+        with open(source, "rb") as f:
+            key.update(f.read())
+        obj = f"{out}/{os.path.basename(source)}-{key.hexdigest()[:12]}.o"
         objects.append(obj)
-    os.environ["CXX"] = cxx
+        if not os.path.exists(obj):
+            todo.append((source, obj, flags, cxx if cpp else cc))
+    with ThreadPoolExecutor(JOBS) as pool:
+        futures = {pool.submit(compile_one, *job): job[0] for job in todo}
+        for n, done in enumerate(as_completed(futures), 1):
+            _, _, code, errors = done.result()
+            name = os.path.basename(futures[done])
+            print(f"  {n}/{len(todo)}  {name}  {'ok' if code == 0 else 'FAILED'}", flush=True)
+            if code != 0:
+                pool.shutdown(cancel_futures=True)
+                stop(f"{name} did not compile. Paste this:\n  " + "\n  ".join(errors[:8] or [f"code {code}"]))
 
     # The game's code, as check.py left it: the newest object of each file
     game = []
@@ -112,4 +132,5 @@ def main():
     sys.exit(0 if code == 0 else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()
