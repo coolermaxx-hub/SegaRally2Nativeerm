@@ -30,3 +30,7 @@ zlib license, see https://github.com/libsdl-org/SDL/blob/release-3.4.18/LICENSE.
 First step, `bash android/stage2/check.sh`: it turns your own `srally2.zip` (in the phone's Downloads) into C++ and
 compiles it, to see whether the phone can. It does not start the game. Everything it makes is in `data/`, `build/`
 and `out/`, which git ignores: **never commit or send them**.
+
+Second step, `bash android/stage2/run.sh`: builds the emulation with no picture and no sound output (`headless.cpp`,
+with `stubs.cpp` and `android/compat/windows.h` standing in for what is Windows-only), runs about a minute of the game
+at full speed and reports how fast the phone does it.

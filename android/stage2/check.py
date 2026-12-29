@@ -34,7 +34,7 @@ def run(step, *cmd):
 
 def safe(text):
     """An error message without the game's addresses"""
-    return re.sub(r"(fn_|L_|0x)[0-9A-Fa-f]{4,}", r"\1X", text)[:200]
+    return re.sub(r"(fn_|L_|0x)[0-9A-Fa-f]{4,}|\b[0-9A-F]{8}\b", lambda m: (m[1] or "") + "X", text)[:200]
 
 
 def compile_one(source, obj, flags):
@@ -130,4 +130,5 @@ def main():
     sys.exit(1 if still else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

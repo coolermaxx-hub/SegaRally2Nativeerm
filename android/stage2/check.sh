@@ -31,5 +31,6 @@ fi
 command -v termux-wake-lock >/dev/null && { termux-wake-lock || true; }
 rc=0
 python3 "$HERE/check.py" "$ROOT" "$ZIP" || rc=$?
+if [ "$rc" = 0 ] && [ "${SR2_RUN:-}" = 1 ]; then python3 "$HERE/run.py" "$ROOT" || rc=$?; fi
 command -v termux-wake-unlock >/dev/null && { termux-wake-unlock || true; }
 exit $rc
