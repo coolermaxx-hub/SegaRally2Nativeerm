@@ -30,6 +30,8 @@
 #include "compose.frag.h"
 #include "compose.vert.h"
 #include "r3d.frag.h"
+#include "shadow.frag.h"
+#include "shadow.vert.h"
 #include "r3d.vert.h"
 
 namespace {
@@ -140,7 +142,8 @@ struct Vertex {   // R3DVertex
 };
 static_assert(sizeof(Vertex) == 72, "vertex layout is shared with the shaders");
 
-enum : uint32_t { TEXTURED = 1, ALPHA_TEST = 2, SMOOTH_UV = 48, LUMINOUS = 64, SPECULAR = 256, WORLD = 65536, ACTOR = 262144 };
+enum : uint32_t { TEXTURED = 1, ALPHA_TEST = 2, SMOOTH_UV = 48, LUMINOUS = 64, SPECULAR = 256, TEX_ALPHA = 512, WORLD = 65536, ACTOR = 262144, DUST = 8388608 };
+constexpr float SHADOW_CEILING = 35.0f;   // what is higher over the eye casts no shadow
 
 struct ViewportPush { float proj[16], sun[4], fog_color[4], params[4], quality[4]; };
 static_assert(sizeof(ViewportPush) == 128, "push constant budget");
@@ -165,15 +168,19 @@ struct Image {
 };
 
 // What is drawn, from the game's defaults to a light version
-// output: the size of the swapchain's images, which Android enlarges to the screen; scale: of the 3D in them
-struct Preset { const char* name; int msaa; float scale; bool ao, bloom; float aniso; uint32_t shadow; float output; };
+// output: the size of the swapchain's images, which Android enlarges to the screen; scale: of the 3D in them;
+// quick: the shadow map without the lighting shader (sort_shadows)
+struct Preset { const char* name; int msaa; float scale; bool ao, bloom; float aniso; uint32_t shadow; float output; bool quick; };
 const Preset PRESETS[] = {
-    {"1 PC PICTURE   (4xMSAA)", 4, 1.0f, true, true, 8, SHADOW_SIZE, 1.0f},
-    {"2 NO MSAA", 1, 1.0f, true, true, 8, SHADOW_SIZE, 1.0f},
-    {"3 SMALL SHADOWS", 1, 1.0f, true, true, 8, 1024, 1.0f},
-    {"4 LIGHT  (67% size)", 1, 1.0f, false, false, 1, 2048, 0.67f},
-    {"5 LOWEST (50% size)", 1, 1.0f, false, false, 0, 1024, 0.5f},
+    {"67% size, OLD SHADOWS", 1, 1.0f, false, false, 1, 2048, 0.67f, false},   // "4 LIGHT" of version 2
+    {"67% size, new shadows", 1, 1.0f, false, false, 1, 2048, 0.67f, true},
+    {"100% size, new shadows", 1, 1.0f, false, false, 1, 2048, 1.0f, true},
+    {"80% size, new shadows", 1, 1.0f, false, false, 1, 2048, 0.8f, true},
+    {"50% size, new shadows", 1, 1.0f, false, false, 1, 2048, 0.5f, true},
 };
+// The demo takes the first of these that reached GOOD_FPS, or the last
+const int BEST_FIRST[] = {2, 3, 1, 4};
+constexpr double GOOD_FPS = 60;
 // The parts of a frame timed on their own (Device::mark, at the end of each)
 enum Stage { T_TEXT, T_SHADOWS, T_WORLD, T_AO, T_GLASS, T_BLOOM, T_EXPOSURE, T_FINAL, STAGES };
 const char* const STAGE_NAMES[STAGES] = {"text", "shadows", "world", "AO", "glass", "bloom", "exposure", "final"};
@@ -681,7 +688,8 @@ struct Renderer {
     Image texture_ram, back, front, text_cells, sky_coords, shadow_map, exposure, blank_color, blank_depth, car_probe;
     Image color, color_ms, depth, depth_resolved, glow, glow_ms, ao, bloom_a, bloom_b, bloom_c, diff_a, diff_b;
     std::vector<Image> pictures;
-    Buffer vertices, uniform, front_staging;
+    Buffer vertices, uniform, front_staging, shadow_indices;
+    uint32_t shadow_solid = 0, shadow_cut = 0, shadow_other = 0;   // corners, in this order in shadow_indices
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE, replace_sampler = VK_NULL_HANDLE, overlay_sampler = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSetLayout r3d_sl = VK_NULL_HANDLE, aux_sl = VK_NULL_HANDLE, compose_sl = VK_NULL_HANDLE, fx_sl = VK_NULL_HANDLE,
@@ -693,7 +701,7 @@ struct Renderer {
     VkPipeline opaque = VK_NULL_HANDLE, translucent = VK_NULL_HANDLE, trans_depth = VK_NULL_HANDLE, blob = VK_NULL_HANDLE,
                shadow = VK_NULL_HANDLE, compose = VK_NULL_HANDLE, blur = VK_NULL_HANDLE, measure = VK_NULL_HANDLE,
                compose_glow = VK_NULL_HANDLE, ao_pass = VK_NULL_HANDLE, ao_apply = VK_NULL_HANDLE, ao_apply_glow = VK_NULL_HANDLE,
-               alpha_taa = VK_NULL_HANDLE, probe = VK_NULL_HANDLE;
+               alpha_taa = VK_NULL_HANDLE, probe = VK_NULL_HANDLE, quick_solid = VK_NULL_HANDLE, quick_cut = VK_NULL_HANDLE;
     int pipelines_made = 0;
 
     void init(Device& d, const Preset& p);
@@ -701,6 +709,7 @@ struct Renderer {
     void make_pipelines();
     void make_targets();
     void set_scene(const std::vector<Vertex>& v, uint32_t opaque_n);
+    void sort_shadows(const std::vector<Vertex>& v);
     void set_text(const void* bgra);
     void record(VkCommandBuffer cmd, VkImageView target);
     void shutdown();
@@ -893,6 +902,7 @@ void Renderer::init(Device& d, const Preset& p) {
     make_image(blank_depth, 1, 1, VK_FORMAT_D32_SFLOAT, sampled, VK_IMAGE_ASPECT_DEPTH_BIT);
     make_image(car_probe, 12, 1, HDR, target);
     make_buffer(vertices, 8u << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    make_buffer(shadow_indices, 1u << 20, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     make_buffer(uniform, sizeof(AtmosphereUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     make_buffer(front_staging, SCREEN_W * SCREEN_H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     memset(front_staging.mapped, 0, front_staging.size);
@@ -1116,7 +1126,7 @@ void Renderer::make_targets() {
 }
 
 VkPipeline Renderer::make_pipeline(const char* name, const PipelineDesc& d) {
-    say("Step: pipeline %d of 14: %s", pipelines_made + 1, name);
+    say("Step: pipeline %d of 16: %s", pipelines_made + 1, name);
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, d.vs, "main", nullptr};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, d.fs, "main", nullptr};
@@ -1194,7 +1204,7 @@ VkPipeline Renderer::make_pipeline(const char* name, const PipelineDesc& d) {
     rend.stencilAttachmentFormat = d.depth && d.stencil ? DEPTH_STENCIL : VK_FORMAT_UNDEFINED;
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gp.pNext = &rend;
-    gp.stageCount = 2;
+    gp.stageCount = d.fs ? 2 : 1;
     gp.pStages = stages;
     gp.pVertexInputState = &vi;
     gp.pInputAssemblyState = &ia;
@@ -1243,6 +1253,7 @@ void Renderer::make_pipelines() {
     VkShaderModule c_vs = load(spv_compose_vert, sizeof(spv_compose_vert)), c_fs = load(spv_compose_frag, sizeof(spv_compose_frag));
     VkShaderModule b_fs = load(spv_bloom_frag, sizeof(spv_bloom_frag)), ao_fs = load(spv_ao_frag, sizeof(spv_ao_frag));
     VkShaderModule aoa_fs = load(spv_ao_apply_frag, sizeof(spv_ao_apply_frag)), al_fs = load(spv_alpha_taa_frag, sizeof(spv_alpha_taa_frag));
+    VkShaderModule s_vs = load(spv_shadow_vert, sizeof(spv_shadow_vert)), s_fs = load(spv_shadow_frag, sizeof(spv_shadow_frag));
     VkShaderModule pr_fs = load(spv_car_probe_frag, sizeof(spv_car_probe_frag));
 
     double t0 = seconds();
@@ -1259,6 +1270,8 @@ void Renderer::make_pipelines() {
     t.depth_only = true;
     trans_depth = make_pipeline("see-through depth", t);
     shadow = make_pipeline("sun shadows", {.vs = r3d_vs, .fs = r3d_fs, .layout = r3d_pl, .depth = true, .depth_write = true, .vertex_input = true});
+    quick_solid = make_pipeline("quick shadows, solid", {.vs = s_vs, .fs = VK_NULL_HANDLE, .layout = r3d_pl, .depth = true, .depth_write = true, .vertex_input = true});
+    quick_cut = make_pipeline("quick shadows, cut out", {.vs = s_vs, .fs = s_fs, .layout = r3d_pl, .depth = true, .depth_write = true, .vertex_input = true});
     PipelineDesc comp{.vs = c_vs, .fs = c_fs, .layout = compose_pl, .color = vk->format};
     compose = make_pipeline("final picture", comp);
     comp.color = VK_FORMAT_R16_SFLOAT;
@@ -1287,6 +1300,34 @@ void Renderer::set_scene(const std::vector<Vertex>& v, uint32_t opaque_n) {
     opaque_count = opaque_n;
     trans_count = uint32_t(v.size()) - opaque_n;
     memcpy(uniform.mapped, &atm, sizeof(atm));
+    if (preset.quick) sort_shadows(v);
+}
+
+// The game draws its shadow map with r3d.frag, all of its lighting included, and keeps only the depth.
+// Here the triangles are sorted by what can make a hole in their shadow:
+//   solid  nothing: no fragment shader at all, and the GPU can skip what is hidden
+//   cut    a picture's see-through texels: shadow.frag
+//   other  the rare rest (across the height limit, cut-outs of the original texture memory): as the game does
+// The picture must stay the same: these are the discards of r3d.frag's shadow pass.
+void Renderer::sort_shadows(const std::vector<Vertex>& v) {
+    static std::vector<uint32_t> kind[3];
+    for (auto& k : kind) k.clear();
+    for (uint32_t i = 0; i + 2 < opaque_count; i += 3) {
+        const uint32_t f = v[i].flags;
+        bool high = false, faint = false;
+        for (uint32_t c = i; c < i + 3; c++) {
+            high |= v[c].pos[0] * atm.axes[4] + v[c].pos[1] * atm.axes[5] + v[c].pos[2] * atm.axes[6] > SHADOW_CEILING;
+            faint |= (v[c].color >> 24) < 8 || ((f & TEX_ALPHA) && (v[c].color >> 24) < 255);
+        }
+        const bool holes = (f & TEXTURED) && (f & (ALPHA_TEST | TEX_ALPHA));
+        const bool odd = high || faint || (f & DUST) || ((f & TEX_ALPHA) && (f & LUMINOUS)) || (holes && !v[i].replace);
+        auto& k = kind[odd ? 2 : holes ? 1 : 0];
+        k.insert(k.end(), {i, i + 1, i + 2});
+    }
+    if (opaque_count * sizeof(uint32_t) > shadow_indices.size) fail("the shadows do not fit their buffer");
+    uint32_t* to = static_cast<uint32_t*>(static_cast<void*>(shadow_indices.mapped));
+    for (auto& k : kind) to = std::copy(k.begin(), k.end(), to);
+    shadow_solid = uint32_t(kind[0].size()), shadow_cut = uint32_t(kind[1].size()), shadow_other = uint32_t(kind[2].size());
 }
 
 void Renderer::set_text(const void* bgra) { memcpy(front_staging.mapped, bgra, front_staging.size); }
@@ -1361,12 +1402,24 @@ void Renderer::record(VkCommandBuffer cmd, VkImageView target) {
     ViewportPush sp{};
     memcpy(sp.proj, atm.shadow_matrix, 64);
     for (int i = 0; i < 3; i++) sp.sun[i] = atm.axes[4 + i];
-    sp.fog_color[1] = 35.0f;
+    sp.fog_color[1] = SHADOW_CEILING;
     sp.fog_color[3] = -1.0f;
     sp.params[3] = sp.quality[0] = sp.quality[3] = 1.0f;
     sp.quality[1] = preset.aniso;
     vkCmdPushConstants(cmd, r3d_pl, both, 0, sizeof(sp), &sp);
-    vkCmdDraw(cmd, opaque_count, 1, 0, 0);
+    if (preset.quick) {
+        vkCmdBindIndexBuffer(cmd, shadow_indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+        uint32_t first = 0;
+        for (auto [p, n] : {std::pair{quick_solid, shadow_solid}, {quick_cut, shadow_cut}, {shadow, shadow_other}}) {
+            if (n) {
+                vkCmdBindPipeline(cmd, GFX, p);
+                vkCmdDrawIndexed(cmd, n, 1, first, 0, 0);
+            }
+            first += n;
+        }
+    } else {
+        vkCmdDraw(cmd, opaque_count, 1, 0, 0);
+    }
     vkCmdEndRendering(cmd);
     to(cmd, shadow_map, READ);
     vk->mark(cmd, T_SHADOWS);
@@ -1583,11 +1636,11 @@ void Renderer::shutdown() {
                      &color_ms, &depth, &depth_resolved, &glow, &glow_ms, &ao, &bloom_a, &bloom_b, &bloom_c, &diff_a, &diff_b})
         drop(*i);
     for (auto& i : pictures) drop(i);
-    for (Buffer* b : {&vertices, &uniform, &front_staging}) drop(*b);
+    for (Buffer* b : {&vertices, &uniform, &front_staging, &shadow_indices}) drop(*b);
     for (VkSampler s : {nearest, linear, replace_sampler, overlay_sampler})
         if (s) vkDestroySampler(dev, s, nullptr);
     for (VkPipeline p : {opaque, translucent, trans_depth, blob, shadow, compose, blur, measure, compose_glow, ao_pass, ao_apply, ao_apply_glow,
-                         alpha_taa, probe})
+                         alpha_taa, probe, quick_solid, quick_cut})
         if (p) vkDestroyPipeline(dev, p, nullptr);
     for (VkPipelineLayout l : {r3d_pl, compose_pl, bloom_pl, ao_pl, alpha_pl})
         if (l) vkDestroyPipelineLayout(dev, l, nullptr);
@@ -1762,7 +1815,7 @@ struct Panel {   // text into the game's 2D layer (BGRA, premultiplied)
 const SDL_Color PLAIN{255, 255, 255, 255}, GREEN{120, 255, 120, 255}, YELLOW{255, 230, 90, 255}, RED{255, 110, 110, 255};
 
 bool copy_report() {   // without the steps: they matter only after a crash, which has its own page
-    std::string text = "SR2 phone test, stage 1, version 2\n";
+    std::string text = "SR2 phone test, stage 1, final demo\n";
     for (auto& l : g_log)
         if (l.compare(0, 5, "Step:") && l.compare(0, 9, "Pipelines") && l.compare(0, 9, "30 frames")) text += l + "\n";
     return SDL_SetClipboardText(text.c_str());
@@ -1831,12 +1884,14 @@ void run_test(Device& vk, Renderer& ren) {
     Result results[PRESET_COUNT];
     int current = 0;
     bool automatic = true, change = false, copied = false;
+    double demo_from = 0, minute_from = 0, minute_worst = 0;   // the demo: a line in the report each minute (heat slows a phone)
+    int minute_frames = 0, minutes = 0;
     ren.init(vk, PRESETS[current]);
     say("Step: first frame");
 
     double start = seconds(), begin = start, last = start, shown = 0, fps_now = 0, copied_at = 0;
     double sum_gpu = 0, sum_cpu = 0, worst = 0, recent = start;
-    double sum_stage[STAGES] = {};
+    double sum_stage[STAGES] = {}, old_shadows = -1, new_shadows = -1;
     int frames = 0, gpu_frames = 0, recent_frames = 0, total = 0;
     auto restart = [&] {   // the measuring, from now
         begin = last = recent = seconds();
@@ -1854,7 +1909,7 @@ void run_test(Device& vk, Renderer& ren) {
             if (e.type == SDL_EVENT_FINGER_DOWN) {
                 if (automatic) continue;   // (copying opens a notice of Android's, in the middle of the test)
                 if (e.tfinger.x < 0.5f) copied = copy_report(), copied_at = seconds();
-                else current = (current + 1) % PRESET_COUNT, change = true;
+                else current = (current + 1) % PRESET_COUNT, change = true, demo_from = 0;
             }
         }
         if (!open) break;
@@ -1882,19 +1937,26 @@ void run_test(Device& vk, Renderer& ren) {
         if (now - shown > 0.25) {
             shown = now;
             int rows = 9 + PRESET_COUNT + (g_problems ? 1 + std::min(g_problems, 4) : 0);
+            if (!automatic) rows = 3 + (g_problems ? 1 + std::min(g_problems, 4) : 0);
             panel.clear(rows);
-            panel.line(YELLOW, "SR2 PHONE TEST, STAGE 1 (modified version, not the game)");
-            panel.line(PLAIN, "%s  Vulkan %u.%u.%u", vk.props.deviceName, VK_API_VERSION_MAJOR(vk.props.apiVersion),
-                       VK_API_VERSION_MINOR(vk.props.apiVersion), VK_API_VERSION_PATCH(vk.props.apiVersion));
-            panel.line(PLAIN, "Screen %ux%u  3D %ux%u  %u triangles", vk.extent.width, vk.extent.height, ren.w, ren.h, (ren.opaque_count + ren.trans_count) / 3);
-            if (vk.gpu_ms >= 0) panel.line(GREEN, "NOW  %5.1f FPS   GPU %5.1f ms", fps_now, vk.gpu_ms);
-            else panel.line(GREEN, "NOW  %5.1f FPS   GPU time: not told by the driver", fps_now);
-            panel.line(PLAIN, " ");
-            panel.line(PLAIN, "  %-29s   FPS   GPU ms  worst ms", "");
-            for (int i = 0; i < PRESET_COUNT; i++) {
-                const Result& r = results[i];
-                if (r.done) panel.line(i == current ? GREEN : PLAIN, "%c %-29s %5.1f   %5.1f   %5.1f", i == current ? '>' : ' ', PRESETS[i].name, r.fps, r.gpu, r.worst);
-                else panel.line(i == current ? GREEN : PLAIN, "%c %-29s %s", i == current ? '>' : ' ', PRESETS[i].name, i == current ? "measuring..." : "waiting");
+            if (automatic) {
+                panel.line(YELLOW, "SR2 PHONE TEST, STAGE 1 (modified version, not the game)");
+                panel.line(PLAIN, "%s  Vulkan %u.%u.%u", vk.props.deviceName, VK_API_VERSION_MAJOR(vk.props.apiVersion),
+                           VK_API_VERSION_MINOR(vk.props.apiVersion), VK_API_VERSION_PATCH(vk.props.apiVersion));
+                panel.line(PLAIN, "Screen %ux%u  3D %ux%u  %u triangles", vk.extent.width, vk.extent.height, ren.w, ren.h, (ren.opaque_count + ren.trans_count) / 3);
+                if (vk.gpu_ms >= 0) panel.line(GREEN, "NOW  %5.1f FPS   GPU %5.1f ms", fps_now, vk.gpu_ms);
+                else panel.line(GREEN, "NOW  %5.1f FPS   GPU time: not told by the driver", fps_now);
+                panel.line(PLAIN, " ");
+                panel.line(PLAIN, "  %-29s   FPS   GPU ms  worst ms", "");
+                for (int i = 0; i < PRESET_COUNT; i++) {
+                    const Result& r = results[i];
+                    if (r.done) panel.line(i == current ? GREEN : PLAIN, "%c %-29s %5.1f   %5.1f   %5.1f", i == current ? '>' : ' ', PRESETS[i].name, r.fps, r.gpu, r.worst);
+                    else panel.line(i == current ? GREEN : PLAIN, "%c %-29s %s", i == current ? '>' : ' ', PRESETS[i].name, i == current ? "measuring..." : "waiting");
+                }
+            } else {
+                const int t = demo_from > 0 ? int(now - demo_from) : 0;
+                panel.line(GREEN, "SR2 GRAPHICS DEMO (not the game)   %.0f FPS", fps_now);
+                panel.line(PLAIN, "%s   GPU %.1f ms   %d:%02d", PRESETS[current].name, vk.gpu_ms, t / 60, t % 60);
             }
             if (g_problems) {
                 panel.line(RED, "%d PROBLEM(S):", g_problems);
@@ -1902,10 +1964,10 @@ void run_test(Device& vk, Renderer& ren) {
                 for (auto& l : g_log)
                     if (!l.compare(0, 9, "PROBLEM: ") && left-- > 0) panel.line(RED, "%s", l.c_str() + 9);
             } 
-            panel.line(PLAIN, " ");
+            if (automatic) panel.line(PLAIN, " ");
             if (copied && now - copied_at < 4) panel.line(GREEN, "COPIED. Now paste it to Claude.");
             else if (automatic) panel.line(YELLOW, "PLEASE WAIT: test %d of %d. Do not touch yet.", current + 1, PRESET_COUNT);
-            else panel.line(GREEN, "FINISHED. Tap LEFT: copy the report");
+            else panel.line(GREEN, "Tap LEFT: copy the report   Tap RIGHT: other size");
             SDL_RenderPresent(panel.draw);
         }
 
@@ -1929,6 +1991,8 @@ void run_test(Device& vk, Renderer& ren) {
         // The time starts at the first picture, and again after a pause: another app, the clipboard...
         if (++total == 1 || ms > 5000) {
             restart();
+            minute_from = now, minute_frames = 0, minute_worst = 0;
+            if (!automatic && demo_from == 0) demo_from = now, minutes = 0;
             continue;
         }
         if (total == 30) {
@@ -1946,6 +2010,14 @@ void run_test(Device& vk, Renderer& ren) {
             sum_cpu += cpu;
             worst = std::max(worst, ms);
         }
+        if (!automatic) {
+            minute_frames++;
+            minute_worst = std::max(minute_worst, ms);
+            if (now - minute_from >= 60) {
+                if (++minutes <= 30) say("DEMO %s, minute %d: %.1f FPS, GPU now %.1f ms, worst %.1f ms", PRESETS[current].name, minutes, minute_frames / (now - minute_from), vk.gpu_ms, minute_worst);
+                minute_from = now, minute_frames = 0, minute_worst = 0;
+            }
+        }
         Result& r = results[current];
         if (!r.done && frames > 1 && now - begin > WARM_UP + MEASURE) {
             r = {true, frames / (now - begin - WARM_UP), worst, gpu_frames ? sum_gpu / gpu_frames : -1, sum_cpu / frames};
@@ -1957,12 +2029,17 @@ void run_test(Device& vk, Renderer& ren) {
                 parts += part;
             }
             say("%s", parts.c_str());
+            if (current < 2 && gpu_frames) (current ? new_shadows : old_shadows) = sum_stage[T_SHADOWS] / gpu_frames;
             if (automatic) {
                 current = (current + 1) % PRESET_COUNT;
                 change = true;
                 if (results[current].done) {
                     automatic = false;
-                    say("DONE: %d problem(s)", g_problems);
+                    for (int i : BEST_FIRST) {
+                        current = i;
+                        if (results[i].fps >= GOOD_FPS) break;
+                    }
+                    say("DONE: %d problem(s). Shadows %.1f -> %.1f ms. The demo runs at: %s", g_problems, old_shadows, new_shadows, PRESETS[current].name);
                 }
             }
         }

@@ -14,6 +14,13 @@ It is built on the phone, in Termux: `bash android/stage1/build.sh`
 
 No file of the Windows game is changed by it.
 
+### Quick shadows
+
+The game draws its sun shadow map with `r3d.frag`, all of its lighting included, and keeps only the depth. On a phone's
+GPU that was most of the frame. The test sorts the triangles instead (`Renderer::sort_shadows` in `stage1/main.cpp`):
+solid ones need no fragment shader, cut-out ones only `stage1/shadow.frag`, and the rare rest are drawn as the game does.
+The picture is the same. The app compares both, then runs a demo at the sharpest size that reached 60 FPS.
+
 `stage1/sdl3-java.dex` is the Java part of SDL 3.4.18 (`classes.jar` in the official `SDL3-devel-3.4.18-android.zip`;
 zlib license, see https://github.com/libsdl-org/SDL/blob/release-3.4.18/LICENSE.txt), converted with
 `d8 --release --min-api 29`. It has nothing of the game. It is here because Termux's Java does not run on some phones.

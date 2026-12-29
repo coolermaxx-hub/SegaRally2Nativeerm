@@ -77,6 +77,9 @@ say "4/7 The game's shaders, ray tracing off"
 for f in r3d.vert r3d.frag ao.frag ao_apply.frag car_probe.frag alpha_taa.frag bloom.frag compose.frag compose.vert; do
     "$GLSLANG" -V --target-env vulkan1.2 --vn "spv_${f//./_}" -o "$WORK/shaders/$f.h" "$ROOT/src/video/shaders/$f"
 done
+for f in shadow.vert shadow.frag; do   # the port's own
+    "$GLSLANG" -V --target-env vulkan1.2 --vn "spv_${f//./_}" -o "$WORK/shaders/$f.h" "$HERE/$f"
+done
 
 say "5/7 The test program"
 FLAGS=(-O2 -fPIC -DVK_NO_PROTOTYPES -I"$ROOT/third_party/vulkan-headers/include" -I"$ROOT/third_party/volk")
