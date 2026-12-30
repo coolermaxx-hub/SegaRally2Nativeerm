@@ -6,6 +6,7 @@ usage: app.py PROJECT_FOLDER WORK_FOLDER ART_FOLDER SDL_INCLUDE SDL_LIB LIBCXX G
 The APK holds the game's code and data made from your ROM: it is for this phone only.
 """
 import glob
+import hashlib
 import os
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ DRAWING = [f"src/video/{n}.cpp" for n in ("r3d_renderer r3d_raytrace r3d_scene r
 MENUS = ([f"src/ui/{n}.cpp" for n in "frontend frontend_settings menu_music achievement_toast".split()]
          + [f"src/video/{n}.cpp" for n in "ui_overlay picture_reader".split()]
          + [f"src/runtime/{n}.cpp" for n in "gamepad bindings app_input pad_rumble settings_bridge".split()])
-APP = [f"android/app/{n}.cpp" for n in "main report touch_controls ui_android vk_presenter_android audio_android".split()]
+APP = [f"android/app/{n}.cpp" for n in "main report touch_controls vsync ui_android vk_presenter_android audio_android".split()]
 DATA = "crom banked_crom vrom sound_program sound_samples drive_program".split()
 MORE_DATA = "dsb_program dsb_mpeg".split()   # (the music board's, when the ROM has them)
 
@@ -31,9 +32,11 @@ def shaders(glslang):
     """The renderer's shaders as headers; the ray tracing ones too, which it names but never uses here"""
     folder, src = OUT + "/shaders", "src/video/shaders/"
     os.makedirs(folder, exist_ok=True)
-    own = ["android/app/touch.vert", "android/app/touch.frag"]
+    own = [f"android/app/{n}" for n in "touch.vert touch.frag shadow.vert shadow.frag".split()]
     jobs = [(os.path.basename(f), f, []) for f in glob.glob(src + "*.vert") + glob.glob(src + "*.frag") + own]
     jobs += [(n.replace(".", "_rt."), src + n, ["-DRAY_TRACING"]) for n in "r3d.vert r3d.frag ao.frag car_probe.frag".split()]
+    jobs += [("r3d_light.vert", src + "r3d.vert", ["-DLIGHT"]), ("r3d_light.frag", src + "r3d.frag", ["-DLIGHT"]),
+             ("r3d_solid.frag", src + "r3d.frag", ["-DLIGHT", "-DSOLID"])]
     newest = max(os.path.getmtime(f) for f in glob.glob(src + "*") + own)
 
     def one(job):
@@ -53,6 +56,22 @@ def shaders(glslang):
             if error:
                 stop("a shader did not compile. Paste this:\n  " + error)
     return folder
+
+
+def hd_pictures(art, files):
+    """HD LIVERIES and HD HUD, and a list of them: the app cannot look into the APK's folders (ui_android.cpp)"""
+    names = sorted(os.path.relpath(f, art).replace(os.sep, "/") for d in ("", "/2d", "/text") for f in glob.glob(f"{art}/textures{d}/*.*"))
+    if not names:
+        print("(the HD pictures are not there: the game's own are used)")
+        return []
+    texts = hashlib.sha256()
+    for name in names:
+        if name.endswith(".txt"):
+            with open(f"{art}/{name}", "rb") as f:
+                texts.update(f.read())
+    with open(files + "/list.txt", "w") as f:   # (the first line: whether the text files are other ones)
+        f.write("\n".join(["#" + texts.hexdigest(), *names]) + "\n")
+    return [f"assets/textures/list.txt={files}/list.txt"] + [f"assets/{name}={art}/{name}" for name in names]
 
 
 def main():
@@ -87,6 +106,7 @@ def main():
     # The menus' pictures (the project's HD pack): the pictures it cannot find it does without
     for f in sorted(glob.glob(art + "/res/**/*.png", recursive=True)):
         items.append(f"assets/{os.path.relpath(f, art)}={f}")
+    items += hd_pictures(art, files)
     items.append("assets/LICENSE=LICENSE")
     subprocess.run([sys.executable, stage1 + "package.py", work, apk, *items], check=True)
     if shutil.disk_usage(work).free < 1 << 30:

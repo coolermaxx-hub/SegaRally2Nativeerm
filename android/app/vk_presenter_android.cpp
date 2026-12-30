@@ -5,6 +5,8 @@
 // - preTransform IDENTITY: Android turns the picture, not the program
 // - VK_SUBOPTIMAL_KHR is normal and does not rebuild the swapchain
 // - the picture may be smaller than the screen, which enlarges it (g_android_output)
+// - an image may be recorded while the one before is still drawn (android_wait_image)
+// - each image can be meant for one refresh of the screen (android_show_at)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -20,6 +22,35 @@
 static SDL_Window* window_of(HWND h) { return reinterpret_cast<SDL_Window*>(h); }
 std::atomic<bool> g_android_surface_lost{false}, g_android_resize{false};
 float g_android_output = 1.0f;
+
+// The other image's command buffer, fence and semaphore: they take turns with VkPresenter's own
+static struct { VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; VkSemaphore acquired = VK_NULL_HANDLE; } g_other;
+static VkDevice g_device = VK_NULL_HANDLE;
+static VkFence g_next_fence = VK_NULL_HANDLE, g_last_fence = VK_NULL_HANDLE;   // the next image's (used two images ago), the last one's
+static bool g_timed = false;       // VK_GOOGLE_display_timing
+static double g_show_at = 0;
+static uint32_t g_present_id = 0;
+
+double android_wait_image(bool all) {
+    const double from = qpc_seconds();
+    VkFence fences[2] = {g_next_fence, g_last_fence};
+    if (g_device && g_next_fence) vkWaitForFences(g_device, all && g_last_fence ? 2 : 1, fences, VK_TRUE, UINT64_MAX);
+    return qpc_seconds() - from;
+}
+void android_show_at(double seconds) { g_show_at = seconds; }
+
+static VkSwapchainKHR g_timed_swapchain = VK_NULL_HANDLE;
+std::vector<AndroidShown> android_shown() {
+    VkPastPresentationTimingGOOGLE past[16];
+    uint32_t n = 16;
+    std::vector<AndroidShown> out;
+    if (!g_timed || !g_timed_swapchain) return out;
+    if (const VkResult r = vkGetPastPresentationTimingGOOGLE(g_device, g_timed_swapchain, &n, past); r != VK_SUCCESS && r != VK_INCOMPLETE) return out;
+    for (uint32_t i = 0; i < n; i++)
+        if (past[i].desiredPresentTime && past[i].actualPresentTime)
+            out.push_back({double(past[i].desiredPresentTime) * 1e-9, double(past[i].actualPresentTime) * 1e-9, double(past[i].earliestPresentTime) * 1e-9});
+    return out;
+}
 
 static bool check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return true;
@@ -109,13 +140,20 @@ bool VkPresenter::init(const char* title, int width, int height, bool, int, int,
     features.pNext = &f13;
     features.features.samplerAnisotropy = VK_TRUE;
     features.features.independentBlend = independent_blend_ ? VK_TRUE : VK_FALSE;
-    const char* swapchain_ext = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    std::vector<const char*> wanted = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    uint32_t en = 0;
+    vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &en, nullptr);
+    std::vector<VkExtensionProperties> offered(en);
+    vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &en, offered.data());
+    for (const VkExtensionProperties& e : offered) g_timed |= strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0;
+    if (g_timed) wanted.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+    printf("[video] images %s\n", g_timed ? "for a set refresh" : "shown as they come");
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &features;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1;
-    dci.ppEnabledExtensionNames = &swapchain_ext;
+    dci.enabledExtensionCount = uint32_t(wanted.size());
+    dci.ppEnabledExtensionNames = wanted.data();
     if (!check(vkCreateDevice(gpu_, &dci, nullptr, &device_), "vkCreateDevice")) return false;
     volkLoadDevice(device_);
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
@@ -153,11 +191,15 @@ bool VkPresenter::init(const char* title, int width, int height, bool, int, int,
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     vkAllocateCommandBuffers(device_, &cai, &cmd_);
+    vkAllocateCommandBuffers(device_, &cai, &g_other.cmd);
     VkSemaphoreCreateInfo semi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     vkCreateSemaphore(device_, &semi, nullptr, &acquired_);
+    vkCreateSemaphore(device_, &semi, nullptr, &g_other.acquired);
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     vkCreateFence(device_, &fi, nullptr, &fence_);
+    vkCreateFence(device_, &fi, nullptr, &g_other.fence);
+    g_device = device_, g_next_fence = fence_, g_last_fence = g_other.fence;
     if (!create_swapchain()) return false;
     show_wait();
     return true;
@@ -168,7 +210,7 @@ void VkPresenter::destroy_swapchain() {
         if (views_[i]) vkDestroyImageView(device_, views_[i], nullptr);
     image_count_ = 0;
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
-    swapchain_ = VK_NULL_HANDLE;
+    swapchain_ = g_timed_swapchain = VK_NULL_HANDLE;
 }
 
 bool VkPresenter::create_swapchain() {
@@ -235,7 +277,7 @@ bool VkPresenter::create_swapchain() {
         if (r == VK_ERROR_SURFACE_LOST_KHR || r == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) g_android_surface_lost = true;
         return check(r, "vkCreateSwapchainKHR");
     }
-    swapchain_ = made;
+    swapchain_ = g_timed_swapchain = made;
     format_ = format.format;
     extent_ = size;
     vkGetSwapchainImagesKHR(device_, swapchain_, &image_count_, nullptr);
@@ -311,6 +353,10 @@ void VkPresenter::frame(const RecordFn& record) {
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
+    const VkPresentTimeGOOGLE when{++g_present_id, uint64_t(g_show_at * 1e9)};   // (CLOCK_MONOTONIC, as qpc_seconds)
+    const VkPresentTimesInfoGOOGLE times{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &when};
+    if (g_timed && g_show_at > 0) pi.pNext = &times;
+    g_show_at = 0;
     r = vkQueuePresentKHR(queue_, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) resized_ = true;
     if (r == VK_ERROR_SURFACE_LOST_KHR) g_android_surface_lost = true;
@@ -320,6 +366,10 @@ void VkPresenter::frame(const RecordFn& record) {
     timing_.present += t3 - t2;
     timing_.frames++;
     last_ = {t_fence - t0, t1 - t_fence, t2 - t1, t3 - t2, 0};
+    std::swap(cmd_, g_other.cmd);
+    std::swap(fence_, g_other.fence);
+    std::swap(acquired_, g_other.acquired);
+    g_next_fence = fence_, g_last_fence = g_other.fence;
 }
 
 // The loading picture: a dark ground and a bar (0 to 1; negative: none), in clears alone

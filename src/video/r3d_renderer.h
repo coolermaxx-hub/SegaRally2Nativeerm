@@ -110,6 +110,17 @@ public:
     // Where an image takes nearly all of it the 3D is drawn a little smaller
     // for a while, and DLSS brings it to the full size
     void set_gpu_budget(float ms) { gpu_budget_ms_ = ms; }
+    // Android port, for a phone's graphics chip (never on Windows; before init): quick
+    // shadows, surfaces without holes drawn with less work (sort_light), nothing written
+    // to memory that is not used. An image may be recorded while the one before is still
+    // drawn; the one before that must be done before anything is given for it
+    void set_light(bool on) { light_ = on; }
+    // ... after set_scene, while the graphics chip is still at the last image: the new scene copied to it
+    void stage_scene();
+    // ... the 3D drawn at this share of its size, each way (0.6 to 1), and enlarged by the composition
+    void set_drawn_share(float share) { dyn_scale_ = share; }
+    float last_gpu_ms() const { return last_gpu_ms_; }
+    std::string take_gpu_average();
     void set_max_aspect(float aspect) { max_aspect_ = aspect; }
     void set_pixel_aspect(float a) { px_aspect_ = a; }   // Options::pixel_aspect
     // true: 2D layers upscaled with xBR; false: plain square pixels
@@ -291,6 +302,26 @@ private:
     bool shadow_frame_ = false;        // the shadow map is drawn this frame
     size_t backs_uploaded_ = 0;       // the world's back faces after the scene's vertices (shadowmap_backs)
     VkPipeline shadow_ = VK_NULL_HANDLE;
+    // set_light: quick shadows for solid and for cut-out surfaces (the rest: shadow_), and the
+    // surfaces without holes; the scene's triangles sorted for them, as indices (sort_light)
+    bool light_ = false;
+    VkPipeline shadow_quick_[2] = {}, solid_ = VK_NULL_HANDLE;
+    struct LightRange { uint32_t solid_first, solid_count, holed_first, holed_count; };   // a viewport's
+    std::vector<uint32_t> light_kinds_[5];   // shadows: solid, cut-out, the rest; drawn: solid, with holes
+    uint32_t light_first_[5] = {};           // where each starts in the buffer
+    std::vector<LightRange> light_ranges_;
+    bool light_sorted_ = false;              // for the vertices uploaded
+    uint64_t vertices_serial_ = ~0ull;       // the scene (scene_serial_) vertices_ holds
+    Buffer light_indices_, light_indices_other_, vertices_other_;   // (other: the scene's before, stage_scene)
+    // ... two images at once, one being prepared as the other is drawn (begin_image)
+    Buffer texture_staging_other_, layer_staging_other_;
+    VkQueryPool gpu_times_other_ = VK_NULL_HANDLE;
+    bool gpu_pending_other_ = false, image_begun_ = false;
+    std::vector<std::pair<int, int>> tex_ranges_;   // rows waiting in texture_staging_
+    std::vector<uint8_t> atmosphere_next_;
+    void begin_image();
+    void sort_light();
+    bool upload_scene();
     R3DRayTracer rt_;
     int ray_tracing_ = 2;
     bool rt_frame_ = false;            // something is traced this frame (the structures are built)
@@ -349,6 +380,7 @@ private:
     float dyn_min_ = 0.7f;        // the smallest share: 70%, or more where DLSS takes no less (record)
     double dyn_fixed_ms_ = 2.0;   // the time that does not shrink with the size drawn (DLSS, composition)
     int dyn_calm_ = 0;   // images in a row with room to spare
+    float last_gpu_ms_ = 0;   // the last image measured
     Image diff_a_, diff_b_;            // diffusion (BLOOM): the picture behind the HUD, blurred, quarter size
     VkDescriptorSet diff_sets_[2] = {};   // sources: diff_a_, diff_b_
     bool soft_particles_ = false;

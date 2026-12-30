@@ -50,8 +50,25 @@ code and data made from your ROM: **it is for your own phone only, never share i
 - `android/app/` is what replaces Windows' part: `main.cpp` (for `app.cpp`), `scenes.h`, `touch_controls.cpp`,
   `ui_android.cpp` (letters by stb_truetype for GDI's, pictures by SDL), `vk_presenter_android.cpp`,
   `audio_android.cpp`, `report.cpp`. The renderer, the runtime and the sound are the project's own files, unchanged;
-  the menu has small additions behind `phone` and `_WIN32`. Ray tracing, DLSS, wheels, telemetry, the HD HUD and
-  frame interpolation are off. The picture starts at 67% of the screen's size with the heavier effects off:
+  the menu has small additions behind `phone` and `_WIN32`, the renderer has `set_light` (below). Ray tracing, DLSS,
+  wheels and telemetry are off. The picture starts at 67% of the screen's size with the heavier effects off:
   OPTIONS > DISPLAY and GRAPHICS change that.
+- `pacing.h` and `vsync.cpp` time the images: with MOTION SMOOTH (from the start) the 3D is drawn between the game's 57.5
+  frames too, evenly on the screen's own refreshes: each of them where the phone can (120 a second), else every second one.
+  When images still come late, the 3D alone is drawn smaller for a while, down to 60%, and grows back.
+  An image is prepared while the one before is still drawn, and each is meant for one refresh of the screen where the phone
+  can do that (`VK_GOOGLE_display_timing`): as soon as nearly all of them can make it.
+- HD HUD and HD LIVERIES are on: the project's HD pack is inside the APK, its largest pictures at half their size.
+
+### What the renderer does differently on a phone
+
+`R3DRenderer::set_light` (`src/video/r3d_renderer.cpp`), which nothing on Windows calls:
+
+- The sun's shadows as in stage 1: solid triangles with no fragment shader, cut-out ones with `android/app/shadow.frag`,
+  which reads the texture's alpha alone, and a map of 2048x2048.
+- Surfaces without holes are drawn first, with a version of `r3d.frag` that never discards a pixel (`SOLID`), so that
+  the graphics chip leaves out what is hidden behind them before shading it. The picture is the same.
+- Nothing is written to memory that is not used afterwards (the bloom's source, with BLOOM off).
+- What the processor writes for each image has two copies (`begin_image`), for the image being drawn and the next one.
 
 `third_party/stb/stb_truetype.h` is by Sean Barrett (public domain or MIT, see its end).

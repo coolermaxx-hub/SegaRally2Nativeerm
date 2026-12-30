@@ -38,9 +38,11 @@ layout(location = 4) flat out uint tex;
 layout(location = 5) flat out uint flags;
 layout(location = 6) out vec3 params;
 layout(location = 7) flat out uint replace;
+#ifndef LIGHT   // (Android port, R3DRenderer::set_light: nobody asks for these there)
 layout(location = 8) out vec4 clip_now;    // this image and the previous one, for motion vectors
 layout(location = 9) out vec4 clip_before;
 layout(location = 10) out vec4 dust_light; // DUST: the light bounced onto it (rgb), how much of the sun reaches it (a)
+#endif
 
 #define ATMOSPHERE_BINDING 2
 #include "atmosphere.glsl"
@@ -124,6 +126,7 @@ void main() {
         }
     }
     gl_Position = lens * vec4(seen, 1.0);
+#ifndef LIGHT
     vec4 before = vp.proj[0][3] >= 2.0 ? gl_Position : lens_before * vec4(seen_before, 1.0);
     clip_now = gl_Position;
     clip_before = before;
@@ -132,5 +135,6 @@ void main() {
     // (in the translucent pass, where it is drawn: not in its depth pre-pass)
     if ((in_flags & DUST) != 0u && vp.quality.x < 0.0 && vp.quality.x > -1000.0 && vp.fog_color.w >= 0.0)
         dust_light = traced_dust_light(pos);
+#endif
 #endif
 }

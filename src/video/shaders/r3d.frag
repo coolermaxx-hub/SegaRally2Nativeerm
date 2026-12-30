@@ -8,17 +8,30 @@
 // sun + ambient lighting, fixed shading, specular and fog
 // (docs/real3d_spec.md sections 6 and 7). Textures are filtered with the
 // mip levels the game uploads (trilinear) plus anisotropic taps.
+// LIGHT, for the Android port (R3DRenderer::set_light): without what only DLAA
+// and the ray tracing use. SOLID too: only for surfaces without holes, with
+// nothing that lets a pixel through (discard, the sample mask), so that a
+// phone's graphics chip leaves out what is hidden before it is shaded.
 layout(location = 0) in vec3 view_pos;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in vec2 uv;
 layout(location = 3) in vec4 color;
 layout(location = 4) flat in uint tex;
+#ifdef SOLID
+layout(location = 5) flat in uint flags_in;
+uint flags;
+#else
 layout(location = 5) flat in uint flags;
+#endif
 layout(location = 6) in vec3 params;
 layout(location = 7) flat in uint replace;
+#ifdef LIGHT
+const vec4 dust_light = vec4(0.0, 0.0, 0.0, 1.0);
+#else
 layout(location = 8) in vec4 clip_now;
 layout(location = 9) in vec4 clip_before;
 layout(location = 10) in vec4 dust_light;   // DUST: the light bounced onto it (rgb) and how much of the sun reaches it (a), r3d.vert
+#endif
 
 layout(set = 0, binding = 0) uniform usampler2D texture_ram;   // 2048x2048 R16_UINT
 layout(set = 0, binding = 1) uniform sampler2D replacements[];   // texture pack, RGBA8 with mips
@@ -39,8 +52,10 @@ layout(set = 1, binding = 2) uniform sampler2D car_probes;     // the cars' ligh
 #include "atmosphere.glsl"
 
 layout(location = 0) out vec4 out_color;
+#ifndef LIGHT
 layout(location = 1) out vec4 out_motion;   // DLAA only: pixels from here to the previous image; w how much
                                             // of it a see-through surface lays over what is behind (blended)
+#endif
 layout(location = 2) out vec4 out_glow;     // bloom: the bright part of luminous world surfaces
 
 #include "r3d_texture.glsl"
@@ -475,13 +490,21 @@ void main() {
     // the picture it makes: the textures are filtered for the latter)
     float lod_scale = vp.quality.z > 0.0 ? vp.quality.z : 1.0;
     vec2 duv_dx = dFdx(uv) * lod_scale, duv_dy = dFdy(uv) * lod_scale;
+#ifdef SOLID
+    flags = flags_in & ~(TEX_ALPHA | ALPHA_TEST | DUST);
+#endif
+#ifndef LIGHT
     // Motion vector in pixels; NDC is linear across the screen, so its
     // derivatives give the viewport size without passing it in
     vec2 ndc = clip_now.xy / clip_now.w;
     vec2 px_per_ndc = 1.0 / vec2(dFdx(ndc.x), dFdy(ndc.y));
     out_motion = vec4((clip_before.xy / clip_before.w - ndc) * px_per_ndc, 0.0, 0.0);
+#endif
+#ifndef SOLID
     gl_SampleMask[0] = -1;   // a statically written mask must be set on every path
+#endif
     vec4 col = color;
+#ifndef SOLID
     if ((flags & DUST) != 0u) {   // only in the translucent pass
         if (vp.quality.x <= -1000.0 || vp.quality.x > 0.0 || vp.fog_color.w < 0.0) discard;
         bool puff = (tex & 3u) == 0u;
@@ -515,22 +538,29 @@ void main() {
         // it: DLAA/DLSS looked for the history of the road there, a frame's
         // travel up the screen, and found the car's bumper (a ghost of it in
         // the dust under the car). Blended over what is behind as the cloud is
+#ifndef LIGHT
         out_motion.w = atm.dust_mv.x > 0.0 ? smoothstep(atm.dust_mv.y, atm.dust_mv.z, c.a) : 0.0;
+#endif
         return;
     }
+#endif
     if ((flags & TRANSLATOR) != 0u) col.rgb *= 16.0;
 
+#ifndef SOLID
     // Sun shadow pass (fog_color.w < 0): only what stands near the ground casts
     // shadows; canopies and roofs high above would put whole scenes in the dark
     if (vp.fog_color.w < 0.0 && dot(view_pos, vp.sun.xyz) + vp.fog_color.x > vp.fog_color.y) discard;
     if (vp.fog_color.w < 0.0 && glow_sprite(flags)) discard;   // (a camera flash casts no shadow)
+#endif
 
     vec4 t = vec4(1.0);
     if ((flags & TEXTURED) != 0u) {
         t = sample_texture(duv_dx, duv_dy);
         if ((flags & INVERT_RGB) != 0u) t.rgb = 1.0 - t.rgb;
         if ((flags & (TEX_ALPHA | ALPHA_TEST)) == 0u) t.a = 1.0;
+#ifndef SOLID
         if ((flags & ALPHA_TEST) != 0u && t.a < 32.0 / 255.0) discard;
+#endif
     }
 
     float ambient = vp.params.x;
@@ -541,6 +571,7 @@ void main() {
     if ((flags & LUMINOUS) != 0u && (flags & FIXED_SHADE) != 0u) col.rgb *= 1.0 + fixed_shade + ambient;
 
     vec4 c = t * col;
+#ifndef SOLID
     if (c.a < 1.0 / 32.0) discard;
     // Depth of the nearest see-through surface (spec 7.2); effects stay out of
     // it. Not the game's black patch under each car (its shadow: untextured,
@@ -561,6 +592,7 @@ void main() {
     bool effect = vp.fog_color.w >= 0.0 &&
                   (flags & (WORLD | TEXTURED | LUMINOUS | TEX_ALPHA | SPECULAR | CAR | ACTOR)) == (WORLD | TEXTURED | LUMINOUS | TEX_ALPHA);
     if ((flags & TEX_ALPHA) != 0u && (vp.quality.x > 0.0 ? c.a < 1.0 || effect : c.a >= 1.0 && !effect)) discard;
+#endif
 
     vec3 n = normal;
     float s = 0.0;
@@ -773,6 +805,9 @@ void main() {
     // Optional distance haze
     if ((flags & WORLD) != 0u && atm.haze.a > 0.0)
         c.rgb = distance_haze(c.rgb, view_pos, fog);
+#ifdef SOLID
+    c.a = 1.0;
+#else
     // Opaque pass: the colour written is always solid, since a filtered alpha
     // would let the 2D background show through. With MSAA, alpha-tested edges
     // become partial sample coverage instead (smooth foliage outlines).
@@ -818,6 +853,7 @@ void main() {
         }
         if (d > 0.0 && !lying) c.a *= clamp((view_pos.z + 1e-3 / d) / atm.soft.y, 0.0, 1.0);
     }
+#endif
     out_color = c;
     // Bloom source: fire, explosions and lights are drawn unlit (luminous);
     // only their bright part glows. Everything else writes no glow, so it

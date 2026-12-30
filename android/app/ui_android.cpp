@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -14,10 +15,12 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <utility>
 
 #include "../../src/ui/frontend.h"
 #include "../../src/ui/ui_draw.h"
 #include "../../src/video/image_io.h"
+#include "app.h"
 
 #define STB_TRUETYPE_IMPLEMENTATION
 #define STBTT_STATIC
@@ -161,12 +164,36 @@ static bool load_png(const std::string& path, SDL_PixelFormat format, int& w, in
     return ok;
 }
 
+// The HD pictures are made for a monitor: the largest at half the size here, a
+// quarter of the memory (not the letters, nor the maps of the rev counters'
+// segments, whose colours are numbers)
+static bool too_large(const std::string& path, int w, int h) {
+    return (w > 1024 || h > 1024) && path.starts_with("textures/") && !path.starts_with("textures/text/") && !path.ends_with("_seg.png");
+}
+static void halve(int& w, int& h, std::vector<uint8_t>& rgba) {
+    const int hw = w / 2, hh = h / 2;
+    std::vector<uint8_t> out(size_t(hw) * hh * 4);
+    for (int y = 0; y < hh; y++)
+        for (int x = 0; x < hw; x++) {
+            const uint8_t *a = &rgba[(size_t(2 * y) * w + 2 * x) * 4], *b = a + size_t(w) * 4;
+            uint8_t* o = &out[(size_t(y) * hw + x) * 4];
+            const int s = a[3] + a[7] + b[3] + b[7];   // (colours by how solid they are: no dark rims)
+            for (int c = 0; c < 3; c++)
+                o[c] = uint8_t(s ? (a[c] * a[3] + a[4 + c] * a[7] + b[c] * b[3] + b[4 + c] * b[7] + s / 2) / s : (a[c] + a[4 + c] + b[c] + b[4 + c] + 2) / 4);
+            o[3] = uint8_t((s + 2) / 4);
+        }
+    w = hw, h = hh;
+    rgba.swap(out);
+}
+
 bool png_load(const std::string& path, int& w, int& h, std::vector<uint8_t>& rgba) {
-    return load_png(path, SDL_PIXELFORMAT_RGBA32, w, h, [](void* v, size_t n) -> void* {
-        auto& pixels = *static_cast<std::vector<uint8_t>*>(v);
-        pixels.resize(n * 4);
-        return pixels.data();
-    }, &rgba);
+    if (!load_png(path, SDL_PIXELFORMAT_RGBA32, w, h, [](void* v, size_t n) -> void* {
+            auto& pixels = *static_cast<std::vector<uint8_t>*>(v);
+            pixels.resize(n * 4);
+            return pixels.data();
+        }, &rgba)) return false;
+    if (too_large(path, w, h)) halve(w, h, rgba);
+    return true;
 }
 
 bool png_save(const std::string& path, int w, int h, const uint8_t* rgba) {
@@ -176,14 +203,51 @@ bool png_save(const std::string& path, int w, int h, const uint8_t* rgba) {
     return ok;
 }
 
+// The files of textures/ in the APK, which has no folders to look into: one a line (android/stage2/app.py)
+static const char* const HD_LIST = "textures/list.txt";
+static const std::vector<std::string>& hd_files() {
+    static const std::vector<std::string> files = [] {
+        std::vector<std::string> v;
+        std::string line;
+        for (char c : ui_draw::read_file(HD_LIST))
+            if (c != '\n') line += c;
+            else if (std::string l = std::exchange(line, {}); !l.empty() && l[0] != '#') v.push_back(std::move(l));
+        return v;
+    }();
+    return files;
+}
+
+void unpack_hd_texts() {   // (fopen reads them, which does not know the APK)
+    const char* const done = "textures/unpacked.txt";
+    const std::vector<char> list = ui_draw::read_file(HD_LIST);
+    if (list.empty() || ui_draw::read_file(done) == list) return;
+    for (const char* d : {"textures", "textures/2d", "textures/text"}) mkdir(d, 0700);
+    int n = 0;
+    auto write = [&](const std::string& to, const std::vector<char>& data) {
+        FILE* f = fopen(to.c_str(), "wb");
+        const bool ok = f && fwrite(data.data(), 1, data.size(), f) == data.size();
+        return f && fclose(f) == 0 && ok;
+    };
+    bool all = true;
+    for (const std::string& f : hd_files())
+        if (f.ends_with(".txt")) all &= write(f, ui_draw::read_file(f)), n++;
+    if (all) write(done, list);
+    printf("[start] %d text files of the HD pictures copied%s\n", n, all ? "" : ": not all");
+}
+
 std::vector<std::string> list_files(const std::string& dir, const char* pattern) {
     std::vector<std::string> out;
+    if (dir.starts_with("textures"))
+        for (const std::string& f : hd_files())
+            if (f.size() > dir.size() + 1 && f.starts_with(dir) && f[dir.size()] == '/' && f.find('/', dir.size() + 1) == std::string::npos &&
+                fnmatch(pattern, f.c_str() + dir.size() + 1, 0) == 0) out.push_back(f.substr(dir.size() + 1));
     if (DIR* d = opendir(dir.c_str())) {
         while (const dirent* e = readdir(d))
             if (fnmatch(pattern, e->d_name, 0) == 0) out.push_back(e->d_name);
         closedir(d);
     }
     std::sort(out.begin(), out.end());   // (as Windows gives them)
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 

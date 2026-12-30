@@ -43,6 +43,8 @@ layout(push_constant) uniform Compose {
                       // since the previous game frame (in sky_coords) to draw them back by;
                       // y: SPEED BLUR's strength now (0 = none); z: the 3D view's width over its height;
                       // w: where the race HUD's bands split (R3DRenderer::compose_push)
+    vec4 drawn;       // xy: the share of the 3D image's targets that is drawn, from the top left corner (1 = all,
+                      // but with dynamic resolution without DLSS); zw: its last texels' centres
 } pc;
 
 const ivec2 SIZE_2D = ivec2(496, 384);
@@ -51,6 +53,9 @@ const ivec2 SIZE_BACK = ivec2(496 + 2 * BACK_MARGIN, 384);
 // The foreground column repeated beside the 4:3 area (centre of the 4th from
 // each edge: the upscalers read two columns either side of it)
 const float SIDE_COLUMN = 3.5;
+
+// The 3D image at p (0..1 over what is drawn of it)
+vec2 at3d(vec2 p) { return pc.drawn.x < 1.0 ? min(p * pc.drawn.xy, pc.drawn.zw) : p; }
 
 // ---- SPEED BLUR (not in the original) ---------------------------------------
 
@@ -77,7 +82,7 @@ vec4 speed_blur(vec2 p, vec4 s) {
     for (int i = 0; i < 8; i++) {
         vec2 q = clamp(p + step_ * ((float(i) + jitter) / 8.0), vec2(0.0), vec2(1.0));
         if (off_the_dial(q) < 1.0) q = p;   // (the needle is not smeared out of it either)
-        sum += vec4(textureLod(scene3d, q, 0.0).rgb, textureLod(scene3d_alpha, q, 0.0).r);
+        sum += vec4(textureLod(scene3d, at3d(q), 0.0).rgb, textureLod(scene3d_alpha, at3d(q), 0.0).r);
     }
     return sum / 9.0;
 }
@@ -344,13 +349,13 @@ float exposure() {
 // an old card, a little softer.
 
 float fxaa_luma(vec2 q) {
-    float l = dot(texture(scene3d, q).rgb, vec3(0.299, 0.587, 0.114));
+    float l = dot(texture(scene3d, at3d(q)).rgb, vec3(0.299, 0.587, 0.114));
     return sqrt(l / (1.0 + l));   // HDR values to a perceptual 0..1
 }
 
 // Where to sample the 3D image at p (p itself away from edges)
 vec2 fxaa(vec2 p) {
-    vec2 t = 1.0 / vec2(textureSize(scene3d, 0));
+    vec2 t = 1.0 / (vec2(textureSize(scene3d, 0)) * pc.drawn.xy);
     float lM = fxaa_luma(p);
     float lN = fxaa_luma(p - vec2(0.0, t.y)), lS = fxaa_luma(p + vec2(0.0, t.y));
     float lW = fxaa_luma(p - vec2(t.x, 0.0)), lE = fxaa_luma(p + vec2(t.x, 0.0));
@@ -410,8 +415,8 @@ void main() {
         for (int y = 0; y < 16; y++)
             for (int x = 0; x < 16; x++) {
                 vec2 q = (vec2(x, y) + 0.5) / 16.0;
-                vec4 s = texture(scene3d, q);
-                if (texture(scene3d_alpha, q).r < 0.5) continue;
+                vec4 s = texture(scene3d, at3d(q));
+                if (texture(scene3d_alpha, at3d(q)).r < 0.5) continue;
                 sum += log(max(dot(s.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-3));
                 n += 1.0;
             }
@@ -423,17 +428,17 @@ void main() {
     if (p.x >= 0.0 && p.y >= 0.0 && p.x <= 1.0 && p.y <= 1.0) {
         // FXAA: the 3D image (and its alpha, premultiplied alike) sampled across the edges
         vec2 pf = pc.sharpen.y > 0.5 ? fxaa(p) : p;
-        vec4 s = texture(scene3d, pf);
+        vec4 s = texture(scene3d, at3d(pf));
         // With DLAA the alpha comes from its own anti-aliasing pass, steady
         // from frame to frame like the colour
-        s.a = texture(scene3d_alpha, pf).r;
+        s.a = texture(scene3d_alpha, at3d(pf)).r;
         // Sharpening (SHARPEN), contrast adaptive like AMD's CAS: detail comes
         // back after the anti-aliasing and the diffusion, flat areas and
         // strong edges are left alone (no halos); not on the edges FXAA smoothed
         if (pc.sharpen.x > 0.0 && s.a > 0.0 && pf == p) {
-            vec2 t = 1.0 / vec2(textureSize(scene3d, 0));
-            vec3 a = texture(scene3d, p - vec2(0.0, t.y)).rgb, b = texture(scene3d, p - vec2(t.x, 0.0)).rgb;
-            vec3 d = texture(scene3d, p + vec2(t.x, 0.0)).rgb, e = texture(scene3d, p + vec2(0.0, t.y)).rgb;
+            vec2 t = 1.0 / (vec2(textureSize(scene3d, 0)) * pc.drawn.xy);
+            vec3 a = texture(scene3d, at3d(p - vec2(0.0, t.y))).rgb, b = texture(scene3d, at3d(p - vec2(t.x, 0.0))).rgb;
+            vec3 d = texture(scene3d, at3d(p + vec2(t.x, 0.0))).rgb, e = texture(scene3d, at3d(p + vec2(0.0, t.y))).rgb;
             vec3 lo = min(s.rgb, min(min(a, b), min(d, e))), hi = max(s.rgb, max(max(a, b), max(d, e)));
             vec3 amp = sqrt(clamp(min(lo, 1.0 - hi) / max(hi, vec3(1e-4)), 0.0, 1.0));
             vec3 w = -amp * mix(0.125, 0.2, pc.sharpen.x);

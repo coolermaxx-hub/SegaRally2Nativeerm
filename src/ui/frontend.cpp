@@ -164,7 +164,7 @@ static const wchar_t* const TAB_ABOUT[] = {L"PC edition or the arcade as it was"
 bool Frontend::on_phone(int id) const {   // (no window, no desktop, one refresh rate; no motors in the triggers)
     switch (id) {
     case OPT_DISPLAY: case OPT_RESOLUTION: case OPT_VSYNC: case OPT_SYNC_MONITOR: case OPT_MAXFPS: case OPT_BGFPS:
-    case OPT_MOTION: case OPT_TRIGGERS: case OPT_REAR: case OPT_HUD: case OPT_LIVERIES: return false;
+    case OPT_TRIGGERS: case OPT_REAR: return false;
     case OPT_RT: case OPT_REFLECT: case OPT_GI: return rt_available;
     default: return true;
     }
@@ -363,6 +363,7 @@ std::vector<Frontend::Item> Frontend::items() const {
                  L"On: 30 pictures a second at most while another window has the focus"},
                 {OPT_MOTION, L"MOTION", settings.smooth && !settings.sync_monitor ? L"SMOOTH" : L"ORIGINAL",
                  settings.sync_monitor ? L"ORIGINAL while SYNC TO MONITOR is on"
+                 : phone               ? L"Smooth: the 3D is also drawn between the game's 57.5 frames, evenly, as often as the phone can"
                                        : L"Smooth: the 3D is also drawn between the game's 57.5 frames, at your monitor's refresh rate",
                  !settings.sync_monitor},
                 {OPT_VOLUME, L"EFFECTS", std::to_wstring(settings.volume), L"Volume of the sound effects and voices"},

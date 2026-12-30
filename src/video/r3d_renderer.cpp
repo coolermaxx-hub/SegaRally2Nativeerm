@@ -20,6 +20,13 @@
 #include "r3d_rt.frag.h"
 #include "r3d.vert.h"
 #include "r3d_rt.vert.h"
+#ifdef SR2_APP   // Android port: set_light
+#include "r3d_light.frag.h"
+#include "r3d_light.vert.h"
+#include "r3d_solid.frag.h"
+#include "shadow.frag.h"
+#include "shadow.vert.h"
+#endif
 #include "tilegen.h"
 #include "../common/clock.h"   // [boot] sub-steps
 
@@ -71,7 +78,11 @@ struct AtmosphereUniform {
 // The cars, stands and poles are a few units big, so the map covers little
 // ground at a fine texel (at 220 units and 2048 texels the shadows without
 // ray tracing were blotchy and thin ones vanished)
+#ifdef SR2_APP   // (a phone's screen shows no more)
+constexpr uint32_t SHADOW_SIZE = 2048;
+#else
 constexpr uint32_t SHADOW_SIZE = 4096;   // shadow map, square
+#endif
 constexpr float SHADOW_RANGE = 100.0f;   // how far in front of the camera shadows are drawn (view units)
 // The shadow map's casters include the world's polygons turned away from the
 // camera (R3DScene::backs), as the traced shadows' do: left out, about half
@@ -93,6 +104,7 @@ constexpr VkFormat DEPTH_STENCIL = VK_FORMAT_D32_SFLOAT_S8_UINT;
 struct R3DRenderer::ComposePush {
     float scale[2], offset[2], sharpen[2], window[2], layer2d[2], filter2d[2];
     float hud[4], sky[4], effects[4], motion[4];
+    float drawn[4];
 };
 
 ScreenLayout compute_layout(float win_w, float win_h, float max_aspect, float px_aspect) {
@@ -232,7 +244,10 @@ bool R3DRenderer::init(VkPresenter& vk, float supersample, int msaa, int aniso, 
                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
         return false;
     if (!create_buffer(vertices_, 8u << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) return false;
-    if (!create_buffer(atmosphere_uniform_, sizeof(AtmosphereUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return false;
+    if (!create_buffer(atmosphere_uniform_, sizeof(AtmosphereUniform),
+                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (light_ ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0))) return false;
+    if (light_ && (!create_buffer(texture_staging_other_, texture_staging_.size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+                   !create_buffer(layer_staging_other_, layer_staging_.size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT))) return false;
     memset(atmosphere_uniform_.mapped, 0, sizeof(AtmosphereUniform));
 
     // Clear the texture RAM and the 2D layers once
@@ -689,7 +704,7 @@ VkPipeline R3DRenderer::make_pipeline(const PipelineDesc& d) {
 
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gp.pNext = &rend;
-    gp.stageCount = 2;
+    gp.stageCount = d.fs ? 2 : 1;   // (none: only the depth of solid surfaces)
     gp.pStages = stages;
     gp.pVertexInputState = &vi;
     gp.pInputAssemblyState = &ia;
@@ -724,6 +739,13 @@ bool R3DRenderer::create_pipelines() {
     // With ray queries the 3D pass can also trace the sun shadows
     VkShaderModule r3d_fs = rt_.ready() ? load(spv_r3d_rt_frag, sizeof(spv_r3d_rt_frag))
                                         : load(spv_r3d_frag, sizeof(spv_r3d_frag));
+#ifdef SR2_APP
+    if (light_) {
+        for (VkShaderModule m : {r3d_vs, r3d_fs}) vkDestroyShaderModule(dev_, m, nullptr);
+        r3d_vs = load(spv_r3d_light_vert, sizeof(spv_r3d_light_vert));
+        r3d_fs = load(spv_r3d_light_frag, sizeof(spv_r3d_light_frag));
+    }
+#endif
     VkShaderModule c_vs = load(spv_compose_vert, sizeof(spv_compose_vert));
     VkShaderModule c_fs = load(spv_compose_frag, sizeof(spv_compose_frag));
     VkShaderModule b_fs = load(spv_bloom_frag, sizeof(spv_bloom_frag));
@@ -767,6 +789,18 @@ bool R3DRenderer::create_pipelines() {
     blob_ = make_pipeline(blob);
     shadow_ = make_pipeline({.vs = r3d_vs, .fs = r3d_fs, .layout = r3d_layout_, .color = VK_FORMAT_UNDEFINED,
                              .depth = true, .depth_write = true, .vertex_input = true});
+#ifdef SR2_APP
+    if (light_) {
+        VkShaderModule quick_vs = load(spv_shadow_vert, sizeof(spv_shadow_vert)), quick_fs = load(spv_shadow_frag, sizeof(spv_shadow_frag));
+        for (int k = 0; k < 2; k++)
+            shadow_quick_[k] = make_pipeline({.vs = quick_vs, .fs = k ? quick_fs : VK_NULL_HANDLE, .layout = r3d_layout_, .color = VK_FORMAT_UNDEFINED,
+                                              .depth = true, .depth_write = true, .vertex_input = true});
+        PipelineDesc solid = world;
+        solid.fs = load(spv_r3d_solid_frag, sizeof(spv_r3d_solid_frag));
+        solid_ = make_pipeline(solid);
+        for (auto m : {quick_vs, quick_fs, solid.fs}) vkDestroyShaderModule(dev_, m, nullptr);
+    }
+#endif
     // Full-screen passes: a triangle over the target, no vertex input
     compose_format_ = vk_->swap_format();
     PipelineDesc compose{.vs = c_vs, .fs = c_fs, .layout = compose_layout_, .color = compose_format_};
@@ -987,7 +1021,19 @@ void R3DRenderer::bind_scene_image(VkImageView view, VkImageView alpha) {
     composed_view_ = view;
 }
 
+// set_light: what the processor writes for an image goes to the set of buffers
+// that the image before, perhaps still being drawn, does not use
+void R3DRenderer::begin_image() {
+    if (!light_ || image_begun_) return;
+    image_begun_ = true;
+    std::swap(texture_staging_, texture_staging_other_);
+    std::swap(layer_staging_, layer_staging_other_);
+    std::swap(gpu_times_, gpu_times_other_);
+    std::swap(gpu_pending_, gpu_pending_other_);
+}
+
 void R3DRenderer::set_layers(const uint32_t* back, const uint32_t* front) {
+    begin_image();
     uint8_t* dst = static_cast<uint8_t*>(layer_staging_.mapped);
     memcpy(dst, back, BACK_W * SCREEN_H * 4);
     memcpy(dst + BACK_W * SCREEN_H * 4, front, SCREEN_W * SCREEN_H * 4);
@@ -1021,11 +1067,13 @@ void R3DRenderer::set_layers(const uint32_t* back, const uint32_t* front) {
 }
 
 void R3DRenderer::set_text_cells(const uint32_t* cells) {
+    begin_image();
     memcpy(static_cast<uint8_t*>(layer_staging_.mapped) + (BACK_W + SCREEN_W) * SCREEN_H * 4, cells,
            TEXT_CELLS_BYTES);
 }
 
 void R3DRenderer::set_sky_coords(const uint32_t* coords) {
+    begin_image();
     memcpy(static_cast<uint8_t*>(layer_staging_.mapped) + (BACK_W + SCREEN_W) * SCREEN_H * 4 + TEXT_CELLS_BYTES, coords,
            SKY_COORDS_BYTES);
 }
@@ -1036,6 +1084,8 @@ void R3DRenderer::set_text_atlas(const TextHD& text) {
 }
 
 void R3DRenderer::upload_texture_rows(const std::vector<uint16_t>& rows, int y0, int y1) {
+    begin_image();
+    if (light_) tex_ranges_.push_back({y0, y1});   // (each alone: the rows between two of them are in the other buffer)
     memcpy(static_cast<uint8_t*>(texture_staging_.mapped) + size_t(y0) * 2048 * 2, rows.data(), rows.size() * 2);
     if (tex_y0_ >= tex_y1_) {
         tex_y0_ = y0;
@@ -1493,7 +1543,8 @@ void R3DRenderer::update_atmosphere(const ScreenLayout& lay, uint32_t target_w, 
     u.car_shadow[3] = std::clamp(shade_keep[2], 0.0f, 1.0f);
     memcpy(u.cam0, cam_, sizeof(u.cam0));
     memcpy(u.cam1, cam_ + 4, sizeof(u.cam1));
-    memcpy(atmosphere_uniform_.mapped, &u, sizeof(u));
+    if (!light_) memcpy(atmosphere_uniform_.mapped, &u, sizeof(u));
+    else atmosphere_next_.assign(reinterpret_cast<const uint8_t*>(&u), reinterpret_cast<const uint8_t*>(&u) + sizeof(u));   // (record)
 }
 
 // What every pass of a frame needs
@@ -1522,7 +1573,18 @@ void R3DRenderer::record_uploads(Frame& f) {
         c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         c.imageOffset = {0, tex_y0_, 0};
         c.imageExtent = {2048, uint32_t(tex_y1_ - tex_y0_), 1};
-        vkCmdCopyBufferToImage(cmd, texture_staging_.buffer, texture_ram_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        std::vector<VkBufferImageCopy> parts(1, c);
+        if (light_) {
+            parts.assign(tex_ranges_.size(), c);
+            for (size_t i = 0; i < parts.size(); i++) {
+                parts[i].bufferOffset = VkDeviceSize(tex_ranges_[i].first) * 2048 * 2;
+                parts[i].imageOffset.y = tex_ranges_[i].first;
+                parts[i].imageExtent.height = uint32_t(tex_ranges_[i].second - tex_ranges_[i].first);
+            }
+            tex_ranges_.clear();
+        }
+        vkCmdCopyBufferToImage(cmd, texture_staging_.buffer, texture_ram_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               uint32_t(parts.size()), parts.data());
         transition(cmd, texture_ram_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         tex_y0_ = tex_y1_ = 0;
     }
@@ -1551,6 +1613,12 @@ void R3DRenderer::record_uploads(Frame& f) {
         transition(cmd, sky_coords_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         layers_dirty_ = false;
     }
+    if (!upload_scene()) f.vcount = 0;   // this image without its 3D; tried again on the next
+}
+
+// The scene's vertices to the GPU; false: no memory for them
+bool R3DRenderer::upload_scene() {
+    const size_t vcount = scene_ ? scene_->vertices.size() : 0;
     const size_t nbacks = vcount && (shadowmap_backs() || cam_on_) ? scene_->backs.size() : 0;   // (FREE CAMERA draws them too)
     size_t total = vcount + nbacks;
     if (total * sizeof(R3DVertex) > vertices_.size) {
@@ -1560,17 +1628,34 @@ void R3DRenderer::record_uploads(Frame& f) {
             static bool told = false;
             if (!told) fprintf(stderr, "[video] no memory for the %zu vertices of the 3D scene: not drawn\n", total);
             told = true;
-            f.vcount = backs_uploaded_ = 0;   // this image without its 3D; tried again on the next
-            return;
+            backs_uploaded_ = 0;
+            return false;
         }
         vkDeviceWaitIdle(dev_);
         destroy_buffer(vertices_);
         vertices_ = larger;
+        vertices_serial_ = ~0ull;
     }
+    if (light_ && vertices_serial_ == scene_serial_ && backs_uploaded_ == nbacks) return true;   // (the same scene again, a little later)
+    vertices_serial_ = scene_serial_;
+    light_sorted_ = false;
     if (vcount) memcpy(vertices_.mapped, scene_->vertices.data(), vcount * sizeof(R3DVertex));
     if (nbacks)
         memcpy(static_cast<R3DVertex*>(vertices_.mapped) + vcount, scene_->backs.data(), nbacks * sizeof(R3DVertex));
     backs_uploaded_ = nbacks;
+    return true;
+}
+
+void R3DRenderer::stage_scene() {
+    if (!light_ || !scene_ || vertices_serial_ == scene_serial_) return;
+    std::swap(vertices_, vertices_other_);   // (the last image may still be drawn from the one)
+    std::swap(light_indices_, light_indices_other_);
+    for (const R3DViewport& v : scene_->viewports)
+        if (v.world) {   // (this scene's already, for the sorting: update_atmosphere sets them for each image)
+            for (int i = 0; i < 3; i++) shadow_up_[i] = v.world_axes[3 + i];
+            shadow_height_ = v.camera[1] - v.ground;
+        }
+    if (upload_scene()) sort_light();
 }
 
 // Global illumination: the rays for every pixel of the half-size image (16
@@ -1618,6 +1703,63 @@ void R3DRenderer::record_ray_tracing(const Frame& f) {
     rt_.record(f.cmd);
 }
 
+// set_light: the scene's triangles sorted by what their pixels need.
+// To draw them, those with no holes apart (solid_: r3d.frag SOLID) for each
+// viewport. For the sun's shadow map, all of the world's: solid ones their
+// depth alone, with no shader for the pixels; cut-out ones (leaves, fences)
+// the alpha of their texture (shadow.frag); the rare rest r3d.frag, whole,
+// with its rules for what casts none
+void R3DRenderer::sort_light() {
+    light_sorted_ = true;
+    for (auto& k : light_kinds_) k.clear();
+    light_ranges_.clear();
+    std::vector<uint32_t>&solid = light_kinds_[3], &holed = light_kinds_[4];
+    const float ceiling = 35.0f - shadow_height_;   // (record_shadows' fog_color: canopies and roofs cast none)
+    auto add = [](std::vector<uint32_t>& to, size_t at) {
+        for (size_t c = 0; c < 3; c++) to.push_back(uint32_t(at + c));
+    };
+    auto sort = [&](const std::vector<R3DVertex>& from, size_t first, size_t count, size_t moved, bool draw, bool shade) {
+        if (first + count > from.size()) return;
+        for (size_t i = first; i + 2 < first + count; i += 3) {
+            const R3DVertex* v = &from[i];
+            const uint32_t flags = v->flags;
+            const bool holes = (flags & R3D_TEXTURED) && (flags & (R3D_ALPHA_TEST | R3D_TEX_ALPHA));
+            int high = 0, faint = 0;
+            for (int c = 0; c < 3; c++) {
+                high += v[c].pos[0] * shadow_up_[0] + v[c].pos[1] * shadow_up_[1] + v[c].pos[2] * shadow_up_[2] > ceiling;
+                faint += (v[c].color >> 24) < 8 || ((flags & R3D_TEX_ALPHA) && (v[c].color >> 24) < 255);
+            }
+            if (draw) add(holes || faint || (flags & R3D_DUST) ? holed : solid, moved + i);
+            // (r3d_texture.glsl, glow_sprite: light, not a thing)
+            if (!shade || high == 3 || (flags & (R3D_TEXTURED | R3D_ALPHA_TEST | R3D_LUMINOUS | R3D_TEX_ALPHA | R3D_SPECULAR)) ==
+                                           (R3D_TEXTURED | R3D_ALPHA_TEST | R3D_LUMINOUS | R3D_TEX_ALPHA)) continue;
+            const bool rest = high || faint || (flags & R3D_DUST) || ((flags & R3D_TEX_ALPHA) && (flags & R3D_LUMINOUS));
+            add(light_kinds_[rest ? 2 : holes ? 1 : 0], moved + i);
+        }
+    };
+    const bool shadows = shadow_strength_ > 0;
+    for (const R3DViewport& v : scene_->viewports) {
+        LightRange r{uint32_t(solid.size()), 0, uint32_t(holed.size()), 0};
+        sort(scene_->vertices, v.opaque_first, v.opaque_count, 0, true, shadows && v.world);
+        r.solid_count = uint32_t(solid.size()) - r.solid_first, r.holed_count = uint32_t(holed.size()) - r.holed_first;
+        light_ranges_.push_back(r);
+        if (shadows && v.world && v.back_count && size_t(v.back_first) + v.back_count <= backs_uploaded_)
+            sort(scene_->backs, v.back_first, v.back_count, scene_->vertices.size(), false, true);
+    }
+    size_t all = 0;
+    for (auto& k : light_kinds_) all += k.size();
+    if (all * sizeof(uint32_t) > light_indices_.size) {
+        vkDeviceWaitIdle(dev_);
+        destroy_buffer(light_indices_);
+        if (!create_buffer(light_indices_, all * 2 * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return;   // (drawn unsorted)
+    }
+    uint32_t *const start = static_cast<uint32_t*>(light_indices_.mapped), *to = start;
+    for (int k = 0; k < 5; k++) {
+        light_first_[k] = uint32_t(to - start);
+        to = std::copy(light_kinds_[k].begin(), light_kinds_[k].end(), to);
+    }
+}
+
 void R3DRenderer::record_shadows(const Frame& f) {
     VkCommandBuffer cmd = f.cmd;
     const size_t vcount = f.vcount;
@@ -1652,6 +1794,7 @@ void R3DRenderer::record_shadows(const Frame& f) {
         // is the game's own dark patch under each car, as in the arcade
         // (SR2_CAR_SHADOWMAP=1 casts them as well, to compare)
         static const bool cars = getenv("SR2_CAR_SHADOWMAP") && atoi(getenv("SR2_CAR_SHADOWMAP")) == 1;
+        bool quick = light_ && light_indices_.buffer;   // (one draw of each kind for all of the world)
         for (const R3DViewport& v : scene_->viewports) {
             if (!v.opaque_count || size_t(v.opaque_first) >= scene_->vertices.size()) continue;
             bool car = !v.world && cars && (scene_->vertices[v.opaque_first].flags & R3D_CAR);
@@ -1669,6 +1812,20 @@ void R3DRenderer::record_shadows(const Frame& f) {
             pc.fog_color[3] = -1.0f;
             vkCmdPushConstants(cmd, r3d_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                sizeof(pc), &pc);
+            if (light_) {
+                if (!quick || !v.world) continue;
+                quick = false;
+                vkCmdBindIndexBuffer(cmd, light_indices_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                for (int k = 0; k < 3; k++) {
+                    if (light_kinds_[k].empty()) continue;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, k == 2 ? shadow_ : shadow_quick_[k]);
+                    if (k)   // (once more: lavapipe loses them for the pixels' shader after a pipeline without one)
+                        vkCmdPushConstants(cmd, r3d_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                           sizeof(pc), &pc);
+                    vkCmdDrawIndexed(cmd, uint32_t(light_kinds_[k].size()), 1, light_first_[k], 0, 0);
+                }
+                continue;
+            }
             vkCmdDraw(cmd, v.opaque_count, 1, v.opaque_first, 0);
             // (the world's back faces too: shadowmap_backs)
             if (v.world && v.back_count && size_t(v.back_first) + v.back_count <= backs_uploaded_)
@@ -1881,6 +2038,11 @@ void R3DRenderer::record_world(const Frame& f) {
     cas[2] = ca;   // bloom source, cleared to no glow
     cas[2].imageView = msaa ? glow_ms_.view : glow_.view;
     if (msaa) cas[2].resolveImageView = glow_.view;
+    if (light_ && bloom_strength_ <= 0 && !split) {   // (nobody reads it: not written to memory)
+        cas[2].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        cas[2].resolveMode = VK_RESOLVE_MODE_NONE;
+        cas[2].resolveImageView = VK_NULL_HANDLE;
+    }
     VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     da.imageView = depth_.attach_view;
     da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -2020,7 +2182,7 @@ void R3DRenderer::record_world(const Frame& f) {
                     pc.params[3] = before;
                     pc.quality[0] = pass == 0 ? float(samples_) + alpha_seed : -float(samples_);
                     pc.quality[1] = aniso_;
-                    pc.quality[2] = float(out_w) / float(f.up_w);   // DLSS upscaling: textures as sharp as the picture shown needs
+                    pc.quality[2] = light_ ? 1.0f : float(out_w) / float(f.up_w);   // DLSS upscaling: textures as sharp as the picture shown needs
                     pc.quality[3] = interp_;
                     // Translucent surfaces that are not effects (a whole model made
                     // see-through, like the Carnotaurus' camouflage): only the
@@ -2066,6 +2228,19 @@ void R3DRenderer::record_world(const Frame& f) {
                     vkCmdPushConstants(cmd, r3d_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                        sizeof(pc), &pc);
                     if (pass == 0) {
+                        if (light_ && light_indices_.buffer && k < light_ranges_.size()) {   // (sort_light)
+                            const LightRange& r = light_ranges_[k];
+                            vkCmdBindIndexBuffer(cmd, light_indices_.buffer, 0, VK_INDEX_TYPE_UINT32);
+                            if (r.solid_count) {
+                                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, solid_);
+                                vkCmdDrawIndexed(cmd, r.solid_count, 1, light_first_[3] + r.solid_first, 0, 0);
+                            }
+                            if (r.holed_count) {
+                                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_);
+                                vkCmdDrawIndexed(cmd, r.holed_count, 1, light_first_[4] + r.holed_first, 0, 0);
+                            }
+                            continue;
+                        }
                         vkCmdDraw(cmd, count, 1, v.opaque_first, 0);
                         // FREE CAMERA: what faced away from the game's camera is seen from the other side now
                         // (the scene leaves those out; the solid ones are kept apart, scene_->backs)
@@ -2267,7 +2442,7 @@ bool R3DRenderer::sr2_between_screens() const {
 }
 
 R3DRenderer::ComposePush R3DRenderer::compose_push(const Frame& f) const {
-    static_assert(sizeof(ComposePush) == 112, "compose.frag push constant block");
+    static_assert(sizeof(ComposePush) == 128, "compose.frag push constant block");
     const VkExtent2D extent = f.extent;
     const ScreenLayout& lay = f.lay;
     float W = float(extent.width), H = float(extent.height);
@@ -2286,7 +2461,12 @@ R3DRenderer::ComposePush R3DRenderer::compose_push(const Frame& f) const {
                    // w: the race HUD's splits, in 2-pixel steps, one per byte (top left, top right, bottom)
                    .motion = {back_shift_, speed_blur_, lay.view_w * lay.px_aspect / float(SCREEN_H),
                               sr2_on ? float(sr2_split_[0] / 2 | (sr2_split_[1] / 2) << 8 | (sr2_split_[2] / 2) << 16)
-                                     : 0.0f}};
+                                     : 0.0f},
+                   .drawn = {1, 1, 1, 1}};
+    if (!dlaa_.ready() && f.out_w < f.full_w) {   // dynamic resolution without DLSS: the image is in the top left corner
+        pc.drawn[0] = float(f.out_w) / float(f.full_w), pc.drawn[1] = float(f.out_h) / float(f.full_h);
+        pc.drawn[2] = (float(f.out_w) - 0.5f) / float(f.full_w), pc.drawn[3] = (float(f.out_h) - 0.5f) / float(f.full_h);
+    }
     return pc;
 }
 
@@ -2507,7 +2687,7 @@ void R3DRenderer::record(VkCommandBuffer cmd, VkImageView target, VkExtent2D ext
     // size. DLSS PERFORMANCE and ULTRA PERFORMANCE are there already: always
     // the full size
     uint32_t min_w = std::min(f.full_w, (f.up_w + 1) / 2), min_h = std::min(f.full_h, (f.up_h + 1) / 2);
-    dyn_min_ = std::max(float(min_w) / float(f.full_w), 0.7f);
+    dyn_min_ = std::max(float(min_w) / float(f.full_w), light_ ? 0.6f : 0.7f);
     dyn_fixed_ms_ = std::max(1.0, 2.0 * double(f.up_w) * double(f.up_h) / (2560.0 * 1440.0));
     // (SR2_DYNRES_SCALE=F: debugging aid, always that share, to look at a
     // smaller image; also with --shot)
@@ -2526,6 +2706,7 @@ void R3DRenderer::record(VkCommandBuffer cmd, VkImageView target, VkExtent2D ext
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = GPU_MARKS;
         vkCreateQueryPool(dev_, &qi, nullptr, &gpu_times_);
+        if (light_) vkCreateQueryPool(dev_, &qi, nullptr, &gpu_times_other_);
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(vk_->gpu(), &props);
         timestamp_period_ = props.limits.timestampPeriod;
@@ -2538,7 +2719,15 @@ void R3DRenderer::record(VkCommandBuffer cmd, VkImageView target, VkExtent2D ext
     }
     f.vcount = scene_ ? scene_->vertices.size() : 0;
     record_uploads(f);
+    if (light_ && scene_ && !light_sorted_) sort_light();
     update_atmosphere(f.lay, f.out_w, f.out_h);
+    if (light_) {   // (in the images' order: the one before may still be reading it)
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        vkCmdUpdateBuffer(cmd, atmosphere_uniform_.buffer, 0, atmosphere_next_.size(), atmosphere_next_.data());
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, b.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+    }
 
     // Motion vectors point to where each surface was in the previously
     // displayed image: the same game frame part way back, or the previous
@@ -2597,6 +2786,7 @@ void R3DRenderer::record(VkCommandBuffer cmd, VkImageView target, VkExtent2D ext
         gpu_time_mark(cmd, GPU_COMPOSE);
         gpu_pending_ = true;
     }
+    image_begun_ = false;
 }
 
 // The previous frame is done (one frame in flight): its times are added up
@@ -2604,7 +2794,7 @@ void R3DRenderer::record(VkCommandBuffer cmd, VkImageView target, VkExtent2D ext
 // and a refresh to keep to. SR2_NO_DYNRES: debugging aid, always the full size
 bool R3DRenderer::dynamic_resolution() const {
     static const bool off = getenv("SR2_NO_DYNRES") != nullptr;
-    return !off && gpu_budget_ms_ > 0.0f && dlaa_.dynamic_resolution() && motion_pass_;
+    return light_ || (!off && gpu_budget_ms_ > 0.0f && dlaa_.dynamic_resolution() && motion_pass_);
 }
 
 // The share of the 3D drawn next, from the time the graphics card took for
@@ -2619,7 +2809,7 @@ bool R3DRenderer::dynamic_resolution() const {
 // (half the pixels), nor below what DLSS takes (dyn_min_, record)
 void R3DRenderer::update_dynamic_scale(double gpu_ms) {
     if (getenv("SR2_DYNRES_SCALE")) return;   // (fixed: record)
-    if (!dynamic_resolution() || gpu_ms <= 0.0 || gpu_ms > 200.0) return;
+    if (light_ || !dynamic_resolution() || gpu_ms <= 0.0 || gpu_ms > 200.0) return;   // (light_: set_drawn_share)
     const double budget = gpu_budget_ms_, fixed = dyn_fixed_ms_;
     const float MIN_SCALE = dyn_min_;
     double per_pixel = std::max(gpu_ms - fixed, 0.5) / (double(dyn_scale_) * dyn_scale_);   // at the full size
@@ -2640,6 +2830,17 @@ void R3DRenderer::update_dynamic_scale(double gpu_ms) {
     }
 }
 
+// The images' average since the last call, for the phone's log
+std::string R3DRenderer::take_gpu_average() {
+    const double n = std::max<uint32_t>(uint32_t(gpu_frames_), 1);
+    char text[160];
+    snprintf(text, sizeof text, "gpu %.1f ms on average (shadows %.1f, 3D %.1f, last %.1f)", gpu_sum_[0] / n, gpu_sum_[GPU_SHADOWS] / n,
+             (gpu_sum_[GPU_AO_FROM] + gpu_sum_[GPU_AO_TO] + gpu_sum_[GPU_WORLD]) / n, gpu_sum_[GPU_COMPOSE] / n);
+    std::fill(std::begin(gpu_sum_), std::end(gpu_sum_), 0.0);
+    gpu_frames_ = 0;
+    return text;
+}
+
 void R3DRenderer::gpu_time_report(uint32_t out_w, uint32_t out_h) {
     if (!gpu_times_ || !gpu_pending_) return;
     uint64_t t[GPU_MARKS];
@@ -2647,6 +2848,7 @@ void R3DRenderer::gpu_time_report(uint32_t out_w, uint32_t out_h) {
         return;
     auto ms = [&](uint32_t from, uint32_t to) { return double(t[to] - t[from]) * timestamp_period_ * 1e-6; };
     double total = ms(GPU_START, GPU_COMPOSE);
+    last_gpu_ms_ = float(total);
     update_dynamic_scale(total);
     const bool adapt = adaptive_shadows_ && rt_frame_ && shadow_strength_ > 0.0f && !dlaa_.ready();
     shadow_samples_.update(total, adapt ? gpu_budget_ms_ : 0.0f);
@@ -2670,10 +2872,10 @@ void R3DRenderer::gpu_time_report(uint32_t out_w, uint32_t out_h) {
                 ms(GPU_UPLOADS, GPU_RT), ms(GPU_SHADOWS, GPU_AO_FROM) + ms(GPU_AO_TO, GPU_WORLD), ms(GPU_AO_FROM, GPU_AO_TO),
                 ms(GPU_WORLD, GPU_DLAA), scene_ ? scene_->polygons : size_t(0), out_w, out_h);
     static const bool print = getenv("SR2_GPUTIME") || getenv("LW_GPUTIME");
-    if (!print) return;
+    if (!print && !light_) return;
     for (uint32_t i = 1; i < GPU_MARKS; i++) gpu_sum_[i] += ms(i - 1, i);
     gpu_sum_[0] += ms(GPU_START, GPU_COMPOSE);   // the whole frame
-    if (++gpu_frames_ < 300) return;
+    if (++gpu_frames_ < 300 || light_) return;
     auto avg = [&](uint32_t i) { return gpu_sum_[i] / gpu_frames_; };
     // The 3D pass runs from the shadows to its end, around the occlusion
     double world = avg(GPU_AO_FROM) + avg(GPU_WORLD);
@@ -2702,15 +2904,16 @@ void R3DRenderer::gpu_time_mark(VkCommandBuffer cmd, uint32_t index) {
 void R3DRenderer::shutdown() {
     if (!dev_) return;
     vkDeviceWaitIdle(dev_);
-    for (auto p : {opaque_, translucent_, blob_, trans_depth_, shadow_, compose_measure_, compose_, bloom_, compose_glow_, ao_pass_, ao_apply_, ao_apply_glow_, alpha_taa_, car_probe_pass_})
+    for (auto p : {opaque_, translucent_, blob_, trans_depth_, shadow_, shadow_quick_[0], shadow_quick_[1], solid_, compose_measure_, compose_, bloom_, compose_glow_, ao_pass_, ao_apply_, ao_apply_glow_, alpha_taa_, car_probe_pass_})
         if (p) vkDestroyPipeline(dev_, p, nullptr);
     dlaa_.shutdown();
     rt_.shutdown();
+    if (gpu_times_other_) vkDestroyQueryPool(dev_, gpu_times_other_, nullptr);
     if (gpu_times_) vkDestroyQueryPool(dev_, gpu_times_, nullptr);
     for (Image* img : {&texture_ram_, &back_, &front_, &text_cells_, &sky_coords_, &color_, &color_ms_, &depth_, &motion_, &dlaa_out_, &alpha_out_, &alpha_history_,
                         &glow_, &glow_ms_, &bloom_a_, &bloom_b_, &bloom_c_, &depth_resolved_, &ao_, &shadow_map_, &exposure_, &diff_a_, &diff_b_, &blank_color_, &blank_depth_, &car_probe_})
         destroy_image(*img);
     for (Image& img : replacements_) destroy_image(img);
     for (auto& [slot, img] : overlay_images_) destroy_image(img);
-    for (Buffer* b : {&texture_staging_, &layer_staging_, &vertices_, &atmosphere_uniform_}) destroy_buffer(*b);
+    for (Buffer* b : {&texture_staging_, &texture_staging_other_, &layer_staging_, &layer_staging_other_, &vertices_, &vertices_other_, &light_indices_, &light_indices_other_, &atmosphere_uniform_}) destroy_buffer(*b);
 }

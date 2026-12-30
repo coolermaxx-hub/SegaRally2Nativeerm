@@ -21,16 +21,16 @@ if ! command -v openssl >/dev/null; then pkg install -y openssl-tool; fi
 
 STEP="the app"
 command -v termux-wake-lock >/dev/null && { termux-wake-lock || true; }
-# The menus' background, logo and button pictures: the project's own HD pack, by snicolast (as cmake/hd_pack.cmake)
+# The project's own HD pack, by snicolast (as cmake/hd_pack.cmake): the menus' pictures, the cars' paint, the dashboard
 ART=$WORK/art
-if [ ! -f "$ART/ok-3419062" ]; then
-    say "The menus' pictures (98 MB, only this once)"
+if [ ! -f "$ART/ok-3419062-3" ]; then
+    say "The HD pictures (98 MB, only this once)"
     fetch https://github.com/snicolast/nicohdpacks/releases/download/nicosr2-3419062/nicosr2.zip \
         "$WORK/nicosr2.zip" 4b5860034082b6046df51e84b7ed32c346e0ff07176d50acf70de76a609b8da1
     mkdir -p "$ART"
     unzip -qo "$WORK/nicosr2.zip" 'nicosr2/res/menu/*.png' 'nicosr2/res/pad/*.png' 'nicosr2/res/wheel/*.png' \
-        'nicosr2/res/forest/*.png' -d "$ART"
-    touch "$ART/ok-3419062"
+        'nicosr2/res/forest/*.png' 'nicosr2/textures/*.png' 'nicosr2/textures/*.txt' -x 'nicosr2/textures/art/*' -d "$ART"
+    touch "$ART/ok-3419062-3"
     rm -f "$WORK/nicosr2.zip"
     STEP="the app"
 fi

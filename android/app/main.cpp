@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <map>
 #include <thread>
 
 #include "../../src/audio/scsp.h"
@@ -28,12 +29,13 @@
 #include "../../src/video/r3d_dust.h"
 #include "../../src/video/ui_overlay.h"
 #include "app.h"
+#include "pacing.h"
 #include "scenes.h"
 #include "touch_controls.h"
 
 extern bool g_fast_idle;
 
-static constexpr const char *TITLE = "SR2 Native", *SETTINGS = "save/settings.ini";
+static constexpr const char *TITLE = "SR2 Native", *SETTINGS = "save/settings.ini", *SETTINGS_OF = "save/settings_of.txt";
 // The menus' letters, this much larger than on a monitor: they are read (and touched) at arm's length
 static constexpr float MENU_SCALE = 1.25f;
 
@@ -97,22 +99,10 @@ static FrontendSettings phone_defaults() {   // light ones: what a phone draws a
     s.render_scale = 67;
     s.aa = 2;   // OFF
     s.bloom = 0;
-    s.ao = s.shadows = s.car_probes = s.car_shadows = s.soft = s.hdr = s.reflections = s.dust = s.sharpen = false;
+    s.ao = s.car_probes = s.car_shadows = s.soft = s.hdr = s.reflections = s.dust = s.sharpen = false;
     s.ray_tracing = s.gi = 0;
     s.object_distance = 150;
-    s.hd_hud = s.hd_liveries = false;
-    s.smooth = false;
-    return s;
-}
-
-static FrontendSettings load_settings() {
-    FrontendSettings s = phone_defaults();
-    s.load(SETTINGS);
-    s.experience = 0;   // what a phone has no choice of (Frontend::on_phone)
-    s.hd_hud = s.hd_liveries = s.smooth = s.sync_monitor = s.telemetry = false;
-    s.ray_tracing = s.gi = 0;
-    s.reflections = false;
-    s.render_scale = std::clamp(s.render_scale, 50, 100);
+    s.shadows = s.hd_hud = s.hd_liveries = s.smooth = true;
     return s;
 }
 
@@ -124,12 +114,29 @@ static void save_settings(const FrontendSettings& s) {
     }
 }
 
+static FrontendSettings load_settings() {
+    FrontendSettings s = phone_defaults();
+    s.load(SETTINGS);
+    s.experience = 0;   // what a phone has no choice of (Frontend::on_phone)
+    s.sync_monitor = s.telemetry = false;
+    s.ray_tracing = s.gi = 0;
+    s.reflections = false;
+    s.render_scale = std::clamp(s.render_scale, 50, 100);
+    // Settings saved by version 2, which had none of these and wrote them as off: on, once
+    if (!SDL_GetPathInfo(SETTINGS_OF, nullptr)) {
+        s.shadows = s.hd_hud = s.hd_liveries = s.smooth = true;
+        if (SDL_GetPathInfo(SETTINGS, nullptr)) save_settings(s);
+        if (FILE* f = fopen(SETTINGS_OF, "w")) fputs("3\n", f), fclose(f);
+    }
+    return s;
+}
+
 // The options' values from the menu's, and those a phone sets its own way
 static void take_options(const FrontendSettings& s) {
     options_from_settings(g_opt, s);
     g_opt.msaa = s.aa == 0 ? 4 : 1;
     g_opt.supersample = 1.0f;   // RENDER SCALE is the whole picture's here (g_android_output)
-    g_opt.interp = false;
+    g_opt.interp = s.smooth;
 }
 
 static void apply_picture_options(R3DRenderer& r, const Options& o) {   // (as app.cpp's)
@@ -217,7 +224,8 @@ int main(int, char**) {
     }
     report_start();
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) printf("[sound] %s\n", SDL_GetError());
-    for (const char* d : {"save", "out", "data"}) mkdir(d, 0700);
+    for (const char* d : {"save", "save/clean_textures", "out", "data"}) mkdir(d, 0700);
+    unpack_hd_texts();
 
     g_opt.menu = true;
     g_opt.aniso = 2;
@@ -272,30 +280,33 @@ int main(int, char**) {
     if (pthread_create(&game, &attr, run_game, nullptr) != 0) return report_fail("The game's thread could not be started.");
 
     // ---- The renderer ----
+    TexturePack pack;   // HD LIVERIES, and the port's own pictures: SELECT COURSE's FOREST card (app.cpp)
+    pack.init("textures", "", "save/clean_textures");
+    pack.load_in_background();
+    Composer2D flat;   // the 2D layers, with HD HUD
+    flat.start();
     std::unique_ptr<R3DRenderer> renderer;
-    std::vector<RgbaImage> pictures;   // the port's own given to it so far (another renderer needs them again)
-    const std::vector<uint32_t> no_text(TextHD::ROW_TEXELS * TextHD::ROWS, 0), no_sky(TileGen::SKY_COORDS_W * TileGen::SKY_COORDS_H, 0);
+    std::map<uint32_t, RgbaImage> pictures, overlays;   // what it was given so far, by place (another renderer needs them again)
     auto make_renderer = [&] {
         renderer = std::make_unique<R3DRenderer>();
+        renderer->set_light(true);
         if (!renderer->init(presenter, 1.0f, g_opt.msaa, g_opt.aniso)) return false;
         apply_picture_options(*renderer, g_opt);
-        renderer->set_text_cells(no_text.data());
-        renderer->set_sky_coords(no_sky.data());
-        renderer->set_interpolation(1.0f);
+        renderer->set_text_atlas(flat.text);
         presenter.save_pipeline_cache();
         return true;
     };
     if (!make_renderer()) return report_fail("The 3D renderer could not be started.");
 
     R3DSceneBuilder builder;
-    TexturePack own_pictures;   // SELECT COURSE's FOREST card (app.cpp)
     builder.set_vrom(g_vrom.data(), g_vrom.size());
     builder.set_remove_letterbox(true);
     builder.set_own_models(SR2_OWN_VROM);
-    builder.set_own_pictures(&own_pictures);
+    pack.set_max_slots(renderer->texture_slots());
+    builder.set_own_pictures(&pack);
     builder.own_texture(0x04F00100, {"res/forest/card.png", 0.0f, 2.0f / 3.0f, true, "res/forest/prototype.png"});
     builder.own_texture(0x02F80100, {"res/forest/card.png", 2.0f / 3.0f, 1.0f, true, "res/forest/prototype.png"});
-    builder.set_texture_pack(nullptr, &g_texture_ram);
+    builder.set_texture_pack(&pack, &g_texture_ram);
 
     // ---- The menus ----
     Frontend frontend;
@@ -321,18 +332,37 @@ int main(int, char**) {
     frontend.open_splash();
     printf("[start] ready to draw\n");
 
-    Preparer prep(builder, own_pictures);
+    Preparer prep(builder, pack, flat);
     std::shared_ptr<Prepared> drawn;
     Layers2D own;
     std::vector<uint16_t> rows;
     std::vector<uint32_t> ui_pixels, notice_pixels;
-    uint64_t shown_2d = ~0ull;
+    uint64_t shown_2d = ~0ull, shift_from = ~0ull, shift_to = ~0ull, drawn_from = ~0ull;   // (drawn_from: the vblank of the 3D before `drawn`)
     auto show_2d = [&](const Layers2D& l) {
+        renderer->set_sky_coords(l.sky_coords.data());
+        renderer->set_text_cells(l.text_cells.data());
         renderer->set_layers(l.back.data(), l.front.data());
         renderer->set_sr2_hud_splits(l.splits);
+        renderer->set_sr2_hud_over_picture(l.hud_over_picture);
         renderer->set_hud_band(l.splits[0] || l.splits[1] || l.splits[2]);
         renderer->set_overlay_brightness(l.brightness);
         shown_2d = l.frame;
+        shift_from = l.shift_from, shift_to = l.shift_to;
+    };
+    // New pictures to the renderer; those it had no room for are not used again
+    auto give_pictures = [&] {
+        auto give = [&](std::vector<RgbaImage> fresh, std::map<uint32_t, RgbaImage>& kept, bool overlay) {
+            if (fresh.empty()) return;
+            overlay ? renderer->add_overlays(fresh) : renderer->add_replacements(fresh);
+            for (RgbaImage& i : fresh) kept.insert_or_assign(i.slot, std::move(i));
+        };
+        give(prep.take_pictures(), pictures, false);
+        give(flat.take_pictures(), overlays, true);
+        for (const R3DRenderer::FailedPicture& f : renderer->take_failed()) {
+            printf("[video] no room for a picture of %dx%d\n", f.w, f.h);
+            f.overlay ? flat.drop(f.slot) : prep.drop(f.slot);
+            (f.overlay ? overlays : pictures).erase(f.slot);
+        }
     };
 
     // The options that take effect at once: all of them here
@@ -359,7 +389,8 @@ int main(int, char**) {
             std::vector<uint16_t> texels;
             g_texture_ram.copy_all(texels);
             g_texture_ram.load_all(texels);
-            if (!pictures.empty()) renderer->add_replacements(pictures);
+            for (const auto& [slot, i] : pictures) renderer->add_replacements({i});
+            for (const auto& [slot, i] : overlays) renderer->add_overlays({i});
             if (drawn) {
                 renderer->set_scene(&drawn->scene);
                 show_2d(drawn->layers);
@@ -415,6 +446,13 @@ int main(int, char**) {
     bool music_open = false;
     double music_at = qpc_seconds(), back_at = -10, notice_until = -1, rumble_until = 0, pace = 0;
     Frontend::Screen screen_was = Frontend::Screen::None;
+    Vsync vsync;   // when images are due, and the size of their 3D (pacing.h)
+    vsync.start(reinterpret_cast<SDL_Window*>(presenter.hwnd()));
+    Pacer pacer;
+    Lead lead;
+    Motion motion;
+    uint64_t due = 0;       // the refresh the next image is due at (0: whenever it is ready)
+    float shown_t = 1;
     int presents = 0, second = 0;
     double from = 0, longest = 0, before = 0;
     uint64_t frames_from = 0;
@@ -426,6 +464,7 @@ int main(int, char**) {
         const float aspect = sw > 0 && sh > 0 ? float(sw) / float(sh) : 16.0f / 9.0f;
         // The menus are drawn at the picture's size, not the screen's
         const int w = std::max(1, int(float(sw) * g_android_output + 0.5f)), h = std::max(1, int(float(sh) * g_android_output + 0.5f));
+        vsync.window(reinterpret_cast<SDL_Window*>(presenter.hwnd()));
         g_wide_view = compute_layout(float(w), float(h), g_opt.max_aspect, g_opt.pixel_aspect).view_w / SCREEN_W;
 
         // ---- What the system sent ----
@@ -658,6 +697,8 @@ int main(int, char**) {
         }
         ui.set_motion(menu ? frontend.motion_backdrop() : -1);
         ui.set_freeze(menu && frontend.over_game() && frontend.pause_blur);
+        // An image may be prepared while the last one is still drawn, but not the menus' and notices' (their buffers are single)
+        const bool alone = menu || now <= notice_until + 0.1;
         auto present = [&](bool game) {
             presenter.frame([&](VkCommandBuffer cmd, VkImageView view, VkExtent2D extent) {
                 if (game) renderer->record(cmd, view, extent);
@@ -667,44 +708,74 @@ int main(int, char**) {
             });
             redraw = false;
         };
-        if (menu || g_boot_skip) before = from = 0;
+        if (menu || g_boot_skip) before = from = 0, due = 0, motion.stop();
         if (covered) {   // the menu over its own backdrop, which moves: 60 a second are plenty
             if (now < pace) {
                 SDL_Delay(Uint32(std::clamp((pace - now) * 1000, 1.0, 8.0)));
                 continue;
             }
             pace = std::max(pace + 1.0 / 60, now);
+            android_wait_image(true);
             present(false);
             continue;
         }
         if (g_boot_skip) {   // (a run to SELECT GAME with no menu over it)
+            android_wait_image(true);
             presenter.show_wait(nullptr, -1.0f);
             continue;
         }
-        bool changed = redraw && drawn;
-        std::shared_ptr<Prepared> next = prep.newest();
-        const uint64_t newest_2d = prep.poll_2d();
-        if (auto more = prep.take_pictures(); !more.empty()) {
-            renderer->add_replacements(more);
-            std::move(more.begin(), more.end(), std::back_inserter(pictures));
+        // MOTION SMOOTH: an image at every refresh it is due at, between two game frames; else each frame once
+        // (not in the attract, as app.cpp)
+        const bool smooth = g_opt.interp && !menu && !g_in_attract;
+        const double refresh = vsync.period();
+        double display = now;
+        bool late = false;
+        if (smooth) {
+            const Vsync::Tick tick = vsync.wait(due, 0.002);   // (not longer: the gamepads and fingers are read in between)
+            if (tick.n < due && now - tick.at < 0.1) continue;
+            late = due && tick.n > due;
+            due = tick.n + uint64_t(pacer.step()) + lead.skip();
+            display = tick.at;
+            if (tick.real) android_show_at(lead.show_at(tick.at, refresh));
+        } else {
+            due = 0;
+            motion.stop();
         }
-        if (next && next != drawn) {
+        const bool behind = android_wait_image(alone) > 0.0003;
+        bool changed = redraw && drawn;
+        const Preparer::Frames ready = prep.ready();
+        const uint64_t newest_2d = prep.poll_2d();
+        std::shared_ptr<Prepared> next;
+        if (smooth) next = motion.next(ready, drawn, display);
+        else if (!ready.empty() && ready.back() != drawn) next = ready.back();
+        give_pictures();
+        if (next) {
             changed = true;
+            if (!smooth) late = drawn && next->serial > drawn->serial + 1;
+            drawn_from = drawn ? drawn->state->vblank : ~0ull;
             renderer->set_scene(&next->scene);
+            renderer->stage_scene();
             if (next->layers.frame != ~0ull) show_2d(next->layers);
             drawn = next;
         }
         // With no 3D frames coming, the newest 2D layers alone
-        if (newest_2d != ~0ull && newest_2d != shown_2d && (!drawn || newest_2d > drawn->state->vblank + 4)) {
+        if (newest_2d != ~0ull && newest_2d != shown_2d && (ready.empty() || newest_2d > ready.back()->state->vblank + 4)) {
             prep.take_2d(newest_2d, own);
-            compose_2d(own);
+            flat.compose(own);
+            give_pictures();
             show_2d(own);
             changed = true;
         }
+        const float t = smooth && drawn ? motion.between(*drawn) : menu ? shown_t : 1.0f;
+        if (t != shown_t && drawn) changed = true;
         if (!changed) {
-            SDL_Delay(menu ? 8 : 1);
+            if (!smooth) SDL_Delay(menu ? 8 : 1);
             continue;
         }
+        shown_t = t;
+        renderer->set_interpolation(t);
+        renderer->set_back_shift(drawn && shift_to == drawn->state->vblank && shift_from == drawn_from ? 1 - t : 0.0f);
+        renderer->set_drawn_share(pacer.share());
         {   // SPEED BLUR, eased (app.cpp)
             static double last = 0;
             static float amount = 0;
@@ -723,7 +794,10 @@ int main(int, char**) {
         if (menu) continue;
 
         const double done = qpc_seconds();
+        if (before > 0)
+            pacer.image(late, behind, float((smooth ? refresh * pacer.step() : 1 / 57.5) * 1000), float(refresh * 1000));
         if (before > 0) longest = std::max(longest, done - before);
+        for (const AndroidShown& s : android_shown()) lead.result(s.meant, s.actual, s.earliest, refresh);
         before = done;
         presents++;
         if (from == 0) from = done, presents = 0, longest = 0, frames_from = g_game_frames, presenter.take_timing();
@@ -731,11 +805,12 @@ int main(int, char**) {
             const VkPresenter::Timing t = presenter.take_timing();
             const double k = 1000.0 / std::max(1, t.frames);
             printf("[%4d s] picture %.1f fps, game %.1f, longest gap %.0f ms, make %.0f+%.0f ms, wait %.1f draw %.1f show %.1f ms, "
-                   "%zu polygons, %s\n",
+                   "%zu polygons, %.0f Hz / %d, %d%% on time (+%d), 3D size %.0f%%, %s, worst %s\n",
                    second += 10, presents / (done - from), double(g_game_frames - frames_from) / (done - from), longest * 1000,
                    prep.front_ms.exchange(0), prep.back_ms.exchange(0), t.gpu_wait * k, t.record * k, t.present * k,
-                   drawn ? drawn->scene.polygons : size_t(0), renderer->worst_gpu_frame().c_str());
-            from = done, presents = 0, frames_from = g_game_frames, longest = 0;
+                   drawn ? drawn->scene.polygons : size_t(0), 1 / refresh, smooth ? pacer.step() : 0, lead.shown ? lead.even * 100 / lead.shown : -1, lead.refreshes(), pacer.share() * 100,
+                   renderer->take_gpu_average().c_str(), renderer->worst_gpu_frame().c_str());
+            from = done, presents = 0, frames_from = g_game_frames, longest = 0, lead.even = lead.shown = 0;
         }
     }
     vkDeviceWaitIdle(presenter.device());
