@@ -65,6 +65,13 @@ public:
     FrontendSettings other;
     bool arcade = false;    // ARCADE ORIGINAL is running: no main menu, a pause of its own
     bool versus = false;    // a 2 PLAYERS copy: always PC EDITION, so its settings have no EXPERIENCE section
+    // The Android port (android/app/main.cpp): the letters this much larger, the settings a phone
+    // has nothing for left out, and DEBUG offered to everyone as QUICK RACE, on FOREST at first
+    bool phone = false;
+    float phone_scale = 1;
+    void for_phone(float scale) { phone = true, phone_scale = scale, debug_course_ = 4; }
+    bool on_phone(int id) const;   // a settings row a phone has something for
+    void scroll(int rows);         // a finger slid along the settings or the records: the list follows it
     int aa_at_launch = 0;   // anti-aliasing the renderer was started with
     int scale_at_launch = 100;   // RENDER SCALE the renderer was started with
     std::vector<std::pair<int, int>> resolutions;   // the monitor's (app.cpp, VkPresenter::display_modes)
@@ -328,7 +335,7 @@ private:
     bool drop_key(int vk);
     void draw_drop();
     void placeholder_backdrop();      // no background picture: a drawn one (Sega Rally 2)
-    void shade_backdrop();            // darker at the right and the bottom, the logo: on px_
+    void shade_backdrop(bool logo = true);   // darker at the right and the bottom, the logo: on px_
 
     // The splash screens: their pictures, which one is on and since when
     std::vector<Picture> splash_;
@@ -380,9 +387,9 @@ private:
     // The tab row of the screen on: settings tabs, or ACHIEVEMENTS / STATS
     static constexpr int RECORD_TAB_COUNT = 2;
     static const wchar_t* const RECORD_TAB_NAMES[RECORD_TAB_COUNT];
-    int tab_count() const { return screen_ == Screen::Records ? RECORD_TAB_COUNT : TAB_COUNT; }
+    int tab_count() const { return screen_ == Screen::Records ? RECORD_TAB_COUNT : phone ? int(WHEEL_TAB) : TAB_COUNT; }
     // The first section shown: a versus starts at DISPLAY (EXPERIENCE hidden: it is always PC EDITION)
-    int tab_first() const { return screen_ != Screen::Records && versus ? int(EXPERIENCE_TAB) + 1 : 0; }
+    int tab_first() const { return screen_ != Screen::Records && (versus || phone) ? int(EXPERIENCE_TAB) + 1 : 0; }
     // Records: the rows of the open tab and the first one shown
     struct RecordRow {
         std::wstring label, detail, value;

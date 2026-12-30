@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Android port, stage 2, third step: builds the game as an app on the phone,
-# from your own srally2.zip. It starts straight in a practice race on FOREST.
+# from your own srally2.zip: the whole of it, with its menus.
 #   bash android/stage2/app.sh [path to srally2.zip]
 # The APK holds code and data made from the ROM: never share it (LICENSE).
 set -euo pipefail
@@ -21,16 +21,30 @@ if ! command -v openssl >/dev/null; then pkg install -y openssl-tool; fi
 
 STEP="the app"
 command -v termux-wake-lock >/dev/null && { termux-wake-lock || true; }
-OUT=$WORK/sr2-forest.apk
+# The menus' background, logo and button pictures: the project's own HD pack, by snicolast (as cmake/hd_pack.cmake)
+ART=$WORK/art
+if [ ! -f "$ART/ok-3419062" ]; then
+    say "The menus' pictures (98 MB, only this once)"
+    fetch https://github.com/snicolast/nicohdpacks/releases/download/nicosr2-3419062/nicosr2.zip \
+        "$WORK/nicosr2.zip" 4b5860034082b6046df51e84b7ed32c346e0ff07176d50acf70de76a609b8da1
+    mkdir -p "$ART"
+    unzip -qo "$WORK/nicosr2.zip" 'nicosr2/res/menu/*.png' 'nicosr2/res/pad/*.png' 'nicosr2/res/wheel/*.png' \
+        'nicosr2/res/forest/*.png' -d "$ART"
+    touch "$ART/ok-3419062"
+    rm -f "$WORK/nicosr2.zip"
+    STEP="the app"
+fi
+
+OUT=$WORK/sr2.apk
 rc=0
-python3 "$S2/app.py" "$ROOT" "$WORK" "$SDL_INC" "$SDL_LIB" "$LIBCXX" "$GLSLANG" "$OUT" || rc=$?
+python3 "$S2/app.py" "$ROOT" "$WORK" "$ART/nicosr2" "$SDL_INC" "$SDL_LIB" "$LIBCXX" "$GLSLANG" "$OUT" || rc=$?
 command -v termux-wake-unlock >/dev/null && { termux-wake-unlock || true; }
 [ "$rc" = 0 ] || exit "$rc"
 
 printf '\n\033[1;32mBUILT: %s\033[0m\n' "$OUT"
 if [ -d "$HOME/storage/downloads" ]; then
-    cp "$OUT" "$HOME/storage/downloads/sr2-forest.apk"
-    echo "Now open the Files app, then Downloads, and tap sr2-forest.apk to install it."
+    cp "$OUT" "$HOME/storage/downloads/sr2.apk"
+    echo "Now open the Files app, then Downloads, and tap sr2.apk. It takes the place of SR2 Forest."
     echo "It is made from your ROM: keep it on this phone, never share it."
 else
     echo "It could not be copied to Downloads. Run: termux-setup-storage   then this script again."

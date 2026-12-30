@@ -6,6 +6,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <wctype.h>
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -23,10 +25,16 @@ using HWND = struct HWND__*;   // (the app's window: an SDL_Window)
 using HINSTANCE = struct HINSTANCE__*;
 using HMONITOR = struct HMONITOR__*;
 using LPCWSTR = const wchar_t*;
+using LPWSTR = wchar_t*;
+using BYTE = uint8_t;
+using WORD = uint16_t;
+using HRESULT = int32_t;
 using WPARAM = uintptr_t;
 using LPARAM = intptr_t;
 using LRESULT = intptr_t;
 struct RECT { LONG left, top, right, bottom; };
+struct POINT { LONG x, y; };
+inline BOOL PtInRect(const RECT* r, POINT p) { return p.x >= r->left && p.x < r->right && p.y >= r->top && p.y < r->bottom; }
 struct WINDOWPLACEMENT { UINT length; };
 #define WINAPI
 #define CALLBACK
@@ -115,5 +123,32 @@ inline BOOL SetThreadPriority(HANDLE, int) { return TRUE; }
 #define VK_OEM_7 0xDE
 #define VK_OEM_102 0xE2
 #define MAPVK_VK_TO_VSC 0
-inline UINT MapVirtualKeyA(UINT, UINT) { return 0; }
-inline int GetKeyNameTextA(LONG, char*, int) { return 0; }
+inline UINT MapVirtualKeyW(UINT, UINT) { return 0; }
+inline int GetKeyNameTextW(LONG, wchar_t*, int) { return 0; }
+inline LPWSTR CharUpperW(LPWSTR letter) { return LPWSTR(uintptr_t(towupper(wint_t(uintptr_t(letter))))); }   // (one letter, as bindings.cpp gives it)
+
+// The app's window and a keyboard, if there is one (android/app/main.cpp)
+HWND GetForegroundWindow();
+short GetAsyncKeyState(int vk);
+inline short GetKeyState(int vk) { return GetAsyncKeyState(vk); }
+inline DWORD GetWindowThreadProcessId(HWND, DWORD* pid) { *pid = 0; return 0; }
+
+// GDI's fonts, for the menus (android/app/ui_android.cpp: made with stb_truetype)
+using HDC = void*;
+using HFONT = struct HFONT__*;
+struct TEXTMETRICW { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading; };
+#define FW_NORMAL 400
+#define FW_MEDIUM 500
+#define FW_SEMIBOLD 600
+#define FW_BOLD 700
+#define DEFAULT_CHARSET 1
+#define OUT_TT_ONLY_PRECIS 7
+#define CLIP_DEFAULT_PRECIS 0
+#define ANTIALIASED_QUALITY 4
+#define DEFAULT_PITCH 0
+HANDLE AddFontMemResourceEx(void* data, DWORD size, void*, DWORD* count);
+BOOL RemoveFontMemResourceEx(HANDLE font);
+HFONT CreateFontW(int height, int, int, int, int weight, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCWSTR face);
+BOOL DeleteObject(HFONT font);
+inline HDC CreateCompatibleDC(HDC) { static int dc; return &dc; }
+inline BOOL DeleteDC(HDC) { return TRUE; }

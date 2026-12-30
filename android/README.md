@@ -35,14 +35,23 @@ Second step, `bash android/stage2/run.sh`: builds the emulation with no picture 
 with `stubs.cpp` and `android/compat/windows.h` standing in for what is Windows-only), runs about a minute of the game
 at full speed and reports how fast the phone does it.
 
-Third step, `bash android/stage2/app.sh`: the game as an app, `sr2-forest.apk`, put in Downloads to install. It
-starts straight in a practice race on FOREST (the start and the selects run unseen) and again there when a race is
-over. The APK holds code and data made from your ROM: **it is for your own phone only, never share it**.
+Third step, `bash android/stage2/app.sh`: the game as an app, `sr2.apk`, put in Downloads to install. The APK holds
+code and data made from your ROM: **it is for your own phone only, never share it**.
 
-- Left side of the screen: put a finger down and slide it to steer. Right side: the lower part is the accelerator, the
-  upper part the brake. Top middle: the view. A gamepad works too (left stick, triggers).
-- Back closes it and copies a short report (speeds, errors; the game's addresses hidden) to the clipboard. After a
-  crash the next start copies one.
-- `android/app/` is what replaces Windows' part: `main.cpp` (for `app.cpp`), `vk_presenter_android.cpp`,
-  `audio_android.cpp`. The renderer, the runtime and the sound are the project's own files, unchanged. Ray tracing,
-  sun shadows, reflections, bloom and frame interpolation are off for now, and the picture is 67% of the screen's size.
+- It is the project's own menu (`src/ui/frontend.cpp`), with what a phone has no use for left out: PLAY (the arcade game),
+  QUICK RACE (any course, FOREST too, and any car), OPTIONS, RECORDS, and the pause. The menu's pictures come from the
+  project's HD pack, fetched once by the script as the Windows build does.
+- Touch: the left thumb slides to steer, the right one has GAS, BRAKE and HAND BRAKE, + and - with manual gears, VIEW
+  at the top right and the pause at the top left. In the menus, tap; slide to move a long list.
+- A gamepad (a Backbone, for one) works the menus and the race as on Windows, with its buttons in OPTIONS > CONTROLS.
+  The touch controls go away when it is used and come back with a touch. One without motors: the phone vibrates.
+- Back pauses the race; in the main menu, twice, it closes the game and copies a short report (speeds, errors; the
+  game's addresses hidden) to the clipboard. After a crash the next start copies one.
+- `android/app/` is what replaces Windows' part: `main.cpp` (for `app.cpp`), `scenes.h`, `touch_controls.cpp`,
+  `ui_android.cpp` (letters by stb_truetype for GDI's, pictures by SDL), `vk_presenter_android.cpp`,
+  `audio_android.cpp`, `report.cpp`. The renderer, the runtime and the sound are the project's own files, unchanged;
+  the menu has small additions behind `phone` and `_WIN32`. Ray tracing, DLSS, wheels, telemetry, the HD HUD and
+  frame interpolation are off. The picture starts at 67% of the screen's size with the heavier effects off:
+  OPTIONS > DISPLAY and GRAPHICS change that.
+
+`third_party/stb/stb_truetype.h` is by Sean Barrett (public domain or MIT, see its end).

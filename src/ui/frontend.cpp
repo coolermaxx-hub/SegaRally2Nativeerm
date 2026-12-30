@@ -10,9 +10,11 @@
 #include <ctime>
 #include <initializer_list>
 
+#ifdef _WIN32
 #include <shellapi.h>
 
 #include <wincodec.h>
+#endif
 
 #include "ui_draw.h"
 #include "../common/clock.h"
@@ -81,6 +83,7 @@ bool Frontend::init(const std::string& font_dir) {
     return ok;
 }
 
+#ifdef _WIN32   // (the Android port has its own: android/app/ui_android.cpp)
 // Any picture format Windows can read (WIC), as BGRA with straight alpha
 bool Frontend::load_image(const std::wstring& path, std::vector<uint32_t>& px, int& w_out, int& h_out) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -112,6 +115,7 @@ bool Frontend::load_image(const std::wstring& path, std::vector<uint32_t>& px, i
     h_out = int(h);
     return true;
 }
+#endif
 
 void Frontend::shutdown() {
     video_.close();
@@ -156,6 +160,15 @@ const Frontend::OptionTab Frontend::OPTION_TABS[] = {
 static const wchar_t* const TAB_ABOUT[] = {L"PC edition or the arcade as it was", L"Screen, smoothing, picture",
                                            L"Lighting, ray tracing, arcade art", L"Volume, speakers, sound", L"Devices, keys and buttons, vibration",
                                            L"Controls, force feedback, rotation", L"Telemetry for rigs and haptics"};
+
+bool Frontend::on_phone(int id) const {   // (no window, no desktop, one refresh rate; no motors in the triggers)
+    switch (id) {
+    case OPT_DISPLAY: case OPT_RESOLUTION: case OPT_VSYNC: case OPT_SYNC_MONITOR: case OPT_MAXFPS: case OPT_BGFPS:
+    case OPT_MOTION: case OPT_TRIGGERS: case OPT_REAR: case OPT_HUD: case OPT_LIVERIES: return false;
+    case OPT_RT: case OPT_REFLECT: case OPT_GI: return rt_available;
+    default: return true;
+    }
+}
 
 const wchar_t* Frontend::group_of(Id id) {
     for (const OptionTab& o : OPTION_TABS)
@@ -219,16 +232,18 @@ std::vector<Frontend::Item> Frontend::items() const {
         // (kShowDebugMenu true shows it always)
         constexpr bool kShowDebugMenu = false;
         static const bool debug_menu = kShowDebugMenu || getenv("SR2_DEBUG_MENU") != nullptr;
-        if (debug_menu) list.insert(list.begin() + 1, {DEBUG, L"DEBUG", L"", L"Straight to a race of any course with any car (for testing)"});
+        if (phone) list.insert(list.begin() + 1, {DEBUG, L"QUICK RACE", L"", L"Straight to a practice race: any course, any car. Not for the records"});
+        else if (debug_menu) list.insert(list.begin() + 1, {DEBUG, L"DEBUG", L"", L"Straight to a race of any course with any car (for testing)"});
         return list;
     }
     case Screen::Play:
+        if (phone) return {{ARCADE, L"ARCADE CLASSIC", L"", L"The original arcade game"}, {BACK, L"BACK", L"", L"Return to the main menu"}};
         return {{ARCADE, L"ARCADE CLASSIC", L"", L"The original arcade game"},
                 {VERSUS, L"2 PLAYERS", L"EXPERIMENTAL", L"Split screen on this PC: the arcade's link play, a half of the screen each"},
                 {GHOST, L"GHOST RACE", L"COMING SOON", L"Race against your own best lap (coming soon)", false},
                 {BACK, L"BACK", L"", L"Return to the main menu"}};
     case Screen::Debug: {
-        const wchar_t* lr = pad_prompts ? L"LEFT / RIGHT" : L"LEFT / RIGHT or ENTER";
+        const wchar_t* lr = pad_prompts ? L"LEFT / RIGHT" : phone ? L"A tap" : L"LEFT / RIGHT or ENTER";
         return {{DEBUG_COURSE, L"COURSE", DEBUG_COURSES[debug_course_].name, std::wstring(lr) + L" changes the course of the practice race"},
                 {DEBUG_CAR, L"CAR", DEBUG_CARS[debug_car_].name, std::wstring(lr) + L" changes the car"},
                 {DEBUG_GEARS, L"GEARS", debug_gears_ ? L"MANUAL" : L"AUTOMATIC", std::wstring(lr) + L" changes the transmission"},
@@ -266,7 +281,7 @@ std::vector<Frontend::Item> Frontend::items() const {
             L"NVIDIA DLSS: draws the 3D at a third of the size; the fastest, the softest",
             L"Light edge smoothing over the finished picture: very cheap, for older graphics cards"};
         std::wstring aa_hint = std::wstring(AA_HINTS[std::clamp(settings.aa, 0, 7)]) +
-                               (settings.aa != aa_at_launch ? L".  Applies after a restart (offered when you leave the settings)"
+                               (phone ? L"" : settings.aa != aa_at_launch ? L".  Applies after a restart (offered when you leave the settings)"
                                                             : L".  Applies after a restart");
         wchar_t gamma_text[16];
         swprintf(gamma_text, 16, L"%.2f", settings.gamma / 100.0);
@@ -303,7 +318,8 @@ std::vector<Frontend::Item> Frontend::items() const {
             res_hints[0] = L"The size of the window's picture: shown at " + size_text(client_w, client_h) +
                            L", the same shape, to fit on the desktop.  Enter: the list";
         std::wstring scale_hint = L"The 3D drawn at this share of the picture's size: above 100% sharper and slower, below faster and softer";
-        scale_hint += settings.render_scale != scale_at_launch ? L".  Applies after a restart (offered when you leave the settings)"
+        if (phone) scale_hint = L"The picture drawn at this share of the screen's size: higher is sharper, lower is faster";
+        else scale_hint += settings.render_scale != scale_at_launch ? L".  Applies after a restart (offered when you leave the settings)"
                                                                : L".  Applies after a restart";
         static const wchar_t* const ASPECTS[5] = {L"AUTO", L"32:9", L"21:9", L"16:9", L"4:3"};
         auto aspect_hint = [](int a) -> std::wstring {
@@ -445,7 +461,7 @@ std::vector<Frontend::Item> Frontend::items() const {
             all.push_back({OPT_BIND, bind_lines[i].label, bind_lines[i].value, bind_lines[i].hint, true, int(i)});
         for (size_t i = 0; i < wheel_lines.size(); i++)   // OPTIONS > WHEEL, from wheel.h
             all.push_back({OPT_WHEEL, wheel_lines[i].label, wheel_lines[i].value, wheel_lines[i].hint, true, int(i)});
-        std::vector<Item> list = {{TABS, L"", L"", pad_prompts ? pad_playstation ? L"L1 / R1 change the section" : L"LB / RB change the section"
+        std::vector<Item> list = {{TABS, L"", L"", phone && !pad_prompts ? L"Tap a section to open it" : pad_prompts ? pad_playstation ? L"L1 / R1 change the section" : L"LB / RB change the section"
                                                                : L"Q / E or Tab change the section, or click one"}};
         for (const OptionTab& o : OPTION_TABS)   // the tab's options in their order, then any not listed
             for (const Item& it : all) {
@@ -453,6 +469,7 @@ std::vector<Frontend::Item> Frontend::items() const {
                 // DISPLAY's is the same setting, so only the one under EXPERIENCE
                 if (it.id == OPT_ARCADE_ASPECT && !settings.experience) continue;
                 if (it.id == OPT_ASPECT && arcade) continue;
+                if (phone && !on_phone(it.id)) continue;
                 if (it.id == o.id && o.tab == tab_) list.push_back(it);
             }
         list.push_back(
@@ -581,7 +598,7 @@ void Frontend::activate(const Item& it, int dir) {
     case OPT_ARCADE_ASPECT: arcade_side().aspect = (arcade_side().aspect + dir + 5) % 5; push(Action::SettingsChanged); break;
     case GHOST: break;                               // coming soon
     case VERSUS: push(Action::StartVersus); break;   // the game starts again as two linked copies (app.cpp)
-    case OPTIONS: options_from_pause_ = false; tab_ = versus ? int(EXPERIENCE_TAB) + 1 : 0; open(Screen::Options); selected_ = 1; break;
+    case OPTIONS: options_from_pause_ = false; tab_ = versus || phone ? int(EXPERIENCE_TAB) + 1 : 0; open(Screen::Options); selected_ = 1; break;
     case RECORDS: tab_ = 0; open(Screen::Records); selected_ = 1; break;
     case REC_ROW: break;   // a record: nothing to change
     case QUIT: push(Action::Quit); break;
@@ -600,7 +617,7 @@ void Frontend::activate(const Item& it, int dir) {
     case PHOTO: push(Action::PhotoMode); break;
     case SETTINGS:
         options_from_pause_ = true;
-        tab_ = versus ? int(EXPERIENCE_TAB) + 1 : 0;   // (a versus: no EXPERIENCE section)
+        tab_ = versus || phone ? int(EXPERIENCE_TAB) + 1 : 0;   // (a versus: no EXPERIENCE section)
         slide_to(Screen::Options, 1);   // the pause's entries out to the right, then the page
         break;
     case OPT_DISPLAY:   // applied at once (app.cpp)
@@ -618,7 +635,7 @@ void Frontend::activate(const Item& it, int dir) {
     }
     case OPT_SCALE: {
         static const int STEPS[] = {50, 67, 75, 85, 100, 125, 150, 175, 200};
-        int n = int(std::size(STEPS)), i = 4;
+        int n = phone ? 5 : int(std::size(STEPS)), i = 4;   // (a phone: no more than the screen has)
         for (int k = 0; k < n; k++)
             if (STEPS[k] <= settings.render_scale) i = k;
         settings.render_scale = STEPS[(i + dir + n) % n];
@@ -971,6 +988,19 @@ void Frontend::click(int x, int y) {
     wrap_ = dir == 0;
     activate(list[hovered_], dir == 0 ? +1 : dir);
     wrap_ = false;
+}
+
+void Frontend::scroll(int rows) {
+    if (starting || (screen_ != Screen::Options && screen_ != Screen::Records) || wheel_prompt.on || restart_open_) return;
+    if (drop_open_) {
+        for (; rows; rows += rows > 0 ? -1 : 1) drop_key(rows > 0 ? VK_DOWN : VK_UP);
+        return;
+    }
+    if (!options_scroll_) return;
+    const int last = std::max(0, int(items().size()) - 3);   // (the rows, between the sections and BACK)
+    scroll_ = std::clamp(scroll_ + rows, 0, last);
+    selected_ = 1 + scroll_;   // (the page keeps the chosen row in view)
+    dirty_ = true;
 }
 
 void Frontend::wheel(int x, int y, int delta) {
@@ -1991,11 +2021,12 @@ void Frontend::placeholder_backdrop() {
     }
 }
 
-void Frontend::shade_backdrop() {
+void Frontend::shade_backdrop(bool logo) {
     hgrad(int(w_ * 0.42f), 0, int(w_ * 0.66f), h_, 0x02040A, 0.0f, 0.55f);
     fill(int(w_ * 0.66f), 0, w_, h_, 0x02040A, 0.55f);
     hgrad(int(w_ * 0.66f), 0, w_, h_, 0x02040A, 0.0f, 0.5f);
     vgrad(0, int(h_ * 0.72f), w_, h_, 0x000000, 0.0f, 0.6f);
+    if (!logo) return;
     if (logo_.w > 0) {
         // The logo picture, LOGO_W wide at most, and under it a thin amber
         // rule and what this is, in three lines of amber typewriter capitals;
@@ -2101,14 +2132,15 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
     int w = w_, h = h_;
     int margin = U(110), col_w = U(720);
     int tx = w - margin, band0 = w - margin - col_w, band1 = w;
-    int y0 = int((LOGO_TOP + LOGO_H) * h_) + U(36);
+    const bool tall = phone && screen_ == Screen::Debug;   // rows a finger can choose, in the logo's place too
+    int y0 = tall ? U(56) : int((LOGO_TOP + LOGO_H) * h_) + U(36);
     if (screen_ == Screen::Pause) {   // what this is, over the entries
         text(TITLE, U(64), L"PAUSED", tx, y0 - U(6), 2, {GOLD_TOP, GOLD_BOTTOM, EDGE, U(3), 1, U(4)});
         y0 += U(84);
     }
-    const wchar_t* sub = screen_ == Screen::Debug ? L"DEBUG:  PRACTICE RACE" : nullptr;
+    const wchar_t* sub = screen_ != Screen::Debug ? nullptr : phone ? L"QUICK RACE" : L"DEBUG:  PRACTICE RACE";
     if (sub) {
-        text(MONO, U(24), sub, tx, y0, 2, Style{0xFF8A7A, 0xD8402E});
+        text(MONO, U(tall ? 30.0f : 24.0f), sub, tx, y0, 2, Style{0xFF8A7A, 0xD8402E});
         y0 += U(50);
     }
     if (screen_ == Screen::Main) {   // how far the player has got, at the top left
@@ -2133,7 +2165,7 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
 
     // The entries share what is left of the height, the description under them
     int n = int(list.size());
-    int spacing = std::clamp((h - U(310) - y0) / std::max(1, n), U(44), U(76));   // room for the description under the chosen one
+    int spacing = std::clamp((h - U(phone ? 230.0f : 310.0f) - y0) / std::max(1, n), U(44), U(76));   // room for the description under the chosen one
     int item_px = std::min(U(58), spacing * 72 / 100);
     int y = y0;
     const bool on_main = screen_ == Screen::Main || screen_ == Screen::Play || screen_ == Screen::Pause;
@@ -2144,7 +2176,7 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
                (list[i].id == PAUSE_CREDIT || list[i].id == PAUSE_RESTORE || list[i].id == PC_EDITION);
     };
     auto row_base = [&](int i) {   // the main menu: PLAY big, the others smaller under it
-        return minor(i) ? U(50) : on_main && list[i].id == PLAY ? U(104) : on_main ? U(62) : spacing;
+        return minor(i) ? U(50) : on_main && list[i].id == PLAY ? U(104) : on_main ? U(phone ? 78.0f : 62.0f) : spacing;
     };
     auto heading_base = [&](int i) { return minor(i) && (i == 0 || !minor(i - 1)) ? U(58) : 0; };
     // A short window (720p, 4:3): the entries, their headings and the chosen one's description
@@ -2190,8 +2222,8 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
         }
         const bool hero = on_main && it.id == PLAY;
         const int sp = row_sp(i);
-        const int px = std::min(minor(i) ? U(36) : hero ? U(92) : on_main ? U(46) : item_px, sp * 80 / 100);
-        bool debug_row = it.id >= DEBUG && it.id <= DEBUG_GO;   // DEBUG and its rows in red: not part of the game
+        const int px = std::min(minor(i) ? U(36) : hero ? U(92) : on_main ? U(phone ? 54.0f : 46.0f) : item_px, sp * 80 / 100);
+        bool debug_row = !phone && it.id >= DEBUG && it.id <= DEBUG_GO;   // DEBUG and its rows in red: not part of the game
         const Style st = !it.enabled ? Style{DIM, DIM, EDGE, U(2), 0.9f, U(3)}
                          : sel       ? Style{GOLD_TOP, GOLD_BOTTOM, EDGE, U(2), 1, U(3)}
                          : debug_row ? Style{0xFF8A7A, 0xD8402E, EDGE, U(2), 0.95f, U(3)}
@@ -2204,7 +2236,7 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
         if (!it.value.empty() && (screen_ == Screen::Debug || it.id == PAUSE_CREDIT)) {   // choices: between arrows, left of the name
             int vx = ix - tw - U(40), vy = y + sp / 2;
             triangle(vx, vy, U(18), +1, sel ? 0xFFE08A : 0xB0B8C8, 0.9f);
-            int vw = text(ITEM, U(30), it.value, vx - U(22), vy - U(19), 2, {GOLD_TOP, GOLD_BOTTOM, EDGE, U(2)});
+            int vw = text(ITEM, U(tall ? 38.0f : 30.0f), it.value, vx - U(22), vy - U(tall ? 24.0f : 19.0f), 2, {GOLD_TOP, GOLD_BOTTOM, EDGE, U(2)});
             triangle(vx - U(44) - vw, vy, U(18), -1, sel ? 0xFFE08A : 0xB0B8C8, 0.9f);
         } else if (!it.value.empty())   // e.g. COMING SOON
             text(MONO, U(20), it.value, ix - tw - U(sel && on_main ? 40.0f : 28.0f), y + sp / 2 - U(12), 2, {0x7FB0D8, 0x6090B8});
@@ -2251,6 +2283,10 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
     std::vector<Key> keys;
     if (!starting) keys.push_back({L"A", L"ENTER", L"SELECT"});
     if (screen_ != Screen::Main || starting) keys.push_back({L"B", L"ESC", L"BACK"});
+    if (phone && !pad_prompts) {   // (driven by touch: no keys)
+        keys.clear();
+        text(ITEM, U(17), L"MODIFIED VERSION FOR ANDROID", w - U(70), fy - U(4), 2, {FOOT, FOOT});
+    }
     int kh = U(36), ky = fy + U(12) - kh / 2, x = w - U(70) + U(40);
     for (const Key& k : keys) x -= prompt_width(kh, k.pad, k.key, k.what);
     for (const Key& k : keys) prompt(x, ky, kh, k.pad, k.key, k.what);
@@ -2794,10 +2830,10 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
     const int w = w_, h = h_, n = int(list.size());
     const int n_opts = n - 2;   // list: the sections, the options of the open one, BACK
     const bool rec = screen_ == Screen::Records;   // the records: their sections and rows, nothing to change
-    const int tabs = rec ? RECORD_TAB_COUNT : TAB_COUNT;
+    const int tabs = tab_count();
     const int first = tab_first(), shown_tabs = tabs - first;   // (a versus: from DISPLAY)
     auto tab_label = [&](int t) { return rec ? RECORD_TAB_NAMES[t] : TAB_NAMES[t]; };
-    auto tab_about = [&](int t) { return rec ? RECORD_TAB_ABOUT[t] : TAB_ABOUT[t]; };
+    auto tab_about = [&](int t) { return rec ? RECORD_TAB_ABOUT[t] : phone && t == 2 ? L"Lighting and effects" : TAB_ABOUT[t]; };
     // The page darkens what is behind it: the blurred backdrop, or the paused game
     // (the game's HUD must not show through: blurred under the pause settings, else nearly black)
     fill(0, 0, w, h, over_game && !pause_blur ? 0x000000 : PANEL, over_game && !pause_blur ? 0.9f : 0.6f);
@@ -2866,7 +2902,7 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
     }
 
     // The options in their groups. Rows that do not fit scroll, keeping the chosen one in view
-    const int row_h = U(46), head_h = U(38), head_gap = U(10), label_px = U(30);
+    const int row_h = U(phone ? 60.0f : 46.0f), head_h = U(38), head_gap = U(10), label_px = U(30);
     std::vector<const wchar_t*> group(size_t(std::max(0, n_opts)), nullptr);   // the heading over each row, if any
     std::vector<const wchar_t*> group_name(size_t(std::max(0, n_opts)), L"");  // the group each row is in
     const wchar_t* current = L"";
@@ -3082,6 +3118,7 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
     if (!rec && (tab_ == WHEEL_TAB || (selected_ >= 0 && selected_ < n && list[selected_].id == OPT_BIND)))
         keys.insert(keys.end() - 1, Key{L"Y", L"DEL", L"CLEAR"});
     else if (!rec) keys.insert(keys.begin() + (pad_prompts ? 1 : 2), Key{L"A", L"ENTER", L"LIST"});   // (the wheel's controls: none)
+    if (phone && !pad_prompts) keys.clear();   // (driven by touch)
     int kh = U(34), kx = mx;
     for (const Key& k : keys) prompt(kx, h - U(38) - kh / 2, kh, k.pad, k.key, k.what);
     if (!rec && (tab_ == WHEEL_TAB || tab_ == CONTROLS_TAB) && wheel_prompt.on) draw_wheel_prompt();
@@ -3111,7 +3148,7 @@ bool Frontend::draw(int w, int h, std::vector<uint32_t>& out) {
     if (w != w_ || h != h_) {
         w_ = w;
         h_ = h;
-        u_ = std::min(h / 1080.0f, w / 1440.0f);
+        u_ = std::min(h / 1080.0f, w / 1440.0f) * phone_scale;
         bg_.clear();
         bg_blur_.clear();
     }
@@ -3147,6 +3184,7 @@ bool Frontend::draw(int w, int h, std::vector<uint32_t>& out) {
     };
     if (starting) {   // LOADING (as Virtua Cop 2's): the main menu's look, LOADING where PLAY was
         const std::wstring hint = !loading_hint.empty()      ? loading_hint
+                                  : phone && screen_ == Screen::Debug ? L"The practice race gets ready"
                                   : screen_ == Screen::Debug ? L"DEBUG: the game goes on to the practice race"
                                                              : L"The credit goes in and the game starts: pick your race";
         const Screen keep_screen = screen_;
@@ -3180,6 +3218,9 @@ bool Frontend::draw(int w, int h, std::vector<uint32_t>& out) {
     if (over_game) {
         if (!pause_blur) fill(0, 0, w, h, 0x000000, 0.8f);
         shade_backdrop();   // the main menu's shade and logo
+    } else if (phone && motion_ && screen_ == Screen::Debug) {   // (its rows go up into the logo's place)
+        std::fill(px_, px_ + size_t(w_) * h_, 0u);
+        shade_backdrop(false);
     }
     draw_side_menu(list);
     if (setup_open_ && screen_ == Screen::Play) draw_setup();

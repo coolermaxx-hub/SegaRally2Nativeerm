@@ -2,11 +2,12 @@
 <!-- Android port, stage 2: the game, a modified, unofficial version (see LICENSE). Never share a build of it. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.sr2port.game"
-    android:versionCode="1"
-    android:versionName="stage2">
+    android:versionCode="2"
+    android:versionName="2">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <application
-        android:label="SR2 Forest"
+        android:label="SR2 Native"
         android:hasCode="true"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">

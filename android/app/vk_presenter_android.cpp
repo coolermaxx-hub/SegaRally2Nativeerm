@@ -18,7 +18,7 @@
 
 // hwnd_ is the SDL_Window
 static SDL_Window* window_of(HWND h) { return reinterpret_cast<SDL_Window*>(h); }
-std::atomic<bool> g_android_surface_lost{false};
+std::atomic<bool> g_android_surface_lost{false}, g_android_resize{false};
 float g_android_output = 1.0f;
 
 static bool check(VkResult r, const char* what) {
@@ -259,6 +259,7 @@ bool VkPresenter::create_swapchain() {
 
 void VkPresenter::frame(const RecordFn& record) {
     if (!device_ || lost_) return;
+    if (g_android_resize.exchange(false)) resized_ = true;
     if (resized_ || g_android_surface_lost || !swapchain_) {
         vkDeviceWaitIdle(device_);
         if (!create_swapchain()) {
