@@ -1,6 +1,7 @@
 #include "touch_controls.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +42,8 @@ void phone_vibrate(float strength) {
 }
 
 // ---- The gamepad ----
+static std::atomic<float> g_rumble{0.0f};   // what its motors are asked for: the phone's (update)
+
 void TouchControls::attach(bool on) {
     if (on == attached()) return;
     if (on) {
@@ -49,9 +52,10 @@ void TouchControls::attach(bool on) {
         d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
         d.naxes = SDL_GAMEPAD_AXIS_COUNT;
         d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-        d.name = "Touch screen";
+        d.name = NAME;
         d.Rumble = [](void*, Uint16 low, Uint16 high) {
-            phone_vibrate(std::max(float(low), 0.6f * float(high)) / 65535.0f);
+            g_rumble = std::max(float(low), 0.6f * float(high)) / 65535.0f;
+            phone_vibrate(g_rumble);   // (SDL says it once, however long it lasts: update() goes on with it)
             return true;
         };
         id_ = SDL_AttachVirtualJoystick(&d);
@@ -62,6 +66,7 @@ void TouchControls::attach(bool on) {
         SDL_DetachVirtualJoystick(id_);
         joystick_ = nullptr;
         id_ = 0;
+        g_rumble = 0;
         phone_vibrate(0);
     }
     fingers_.clear();
@@ -127,6 +132,8 @@ void TouchControls::update(float aspect, bool on, bool gears) {
     if (!attached()) return;
     if (std::fabs(aspect - aspect_) > 0.001f) aspect_ = aspect, fingers_.clear();
     on_ = on, gears_ = gears;
+    static bool shaking = false;
+    if (const float r = g_rumble; r > 0 || shaking) phone_vibrate(r), shaking = r > 0;
     if (!on) std::fill(std::begin(held_until_), std::end(held_until_), 0.0);
     const double now = qpc_seconds();
     float amount[ROLES] = {};

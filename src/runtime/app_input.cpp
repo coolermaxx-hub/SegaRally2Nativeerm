@@ -216,6 +216,8 @@ void poll_keyboard(HWND hwnd) {
     poll_car_keys(in, down);
 }
 
+int g_driving_pad = -1;   // the pad that drives, by its number in g_pads; -1: the first one (the Android port chooses)
+
 // Gamepads (gamepad.h) and steering wheels (wheel.h), after the keyboard:
 // what they press is added to it, the stronger steering of the two. The first
 // pad connected drives; on any pad BACK is the coin, and START starts the
@@ -289,7 +291,7 @@ bool poll_gamepads(HWND hwnd) {
         if (w.coin) coin();
         if (w.start) start();
     }
-    bool driver = true;   // the first connected pad is the driver's
+    bool driver = true;   // the first connected pad is the driver's (or g_driving_pad)
     int versus_slot = -1;   // a versus: this player's pad, the only one this copy of the program listens to
     if (g_opt.player) {
         versus_slot = versus_pad_slot(g_opt.player);
@@ -305,7 +307,7 @@ bool poll_gamepads(HWND hwnd) {
         const PadState& pad = g_pads.pad(i);
         if (!pad.connected) continue;
         if (g_opt.player && i != versus_slot) continue;
-        if (driver) {
+        if (g_driving_pad >= 0 ? i == g_driving_pad : driver) {
             if (int car = g_car_select; car >= 0) {   // SELECT CAR: a car a press (d-pad or stick)
                 static CarSelectSteer select;
                 if (int held = select(car, pad.select_dir, qpc_seconds()); held != 0x80) in.steer = held;

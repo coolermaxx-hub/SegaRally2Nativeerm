@@ -12,6 +12,7 @@
 
 class TouchControls {
 public:
+    static constexpr const char* NAME = "Touch screen";   // its gamepad's
     bool init(VkPresenter& vk);
     void shutdown();
 

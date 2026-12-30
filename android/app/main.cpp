@@ -550,6 +550,10 @@ int main(int, char**) {
             if (m > 0.05f) phone_vibrate(m), rumble_until = qpc_seconds() + 0.06;
         }
         if (rumble_until > 0 && qpc_seconds() > rumble_until) phone_vibrate(0), rumble_until = 0;
+        const char* driver = pad ? SDL_GetGamepadName(pad) : TouchControls::NAME;
+        g_driving_pad = -1;
+        for (int i = 0; i < Gamepads::MAX && driver && g_driving_pad < 0; i++)
+            if (const PadState& p = g_pads.pad(i); p.connected && p.name == driver) g_driving_pad = i;
         if (poll_gamepads(presenter.hwnd())) {
             open_pause();
             pad_in_menu = pad != nullptr;
@@ -559,7 +563,7 @@ int main(int, char**) {
         if (g_pads.changed()) {
             std::wstring names;
             for (int i = 0; i < Gamepads::MAX; i++)
-                if (const PadState& p = g_pads.pad(i); p.connected && p.name != "Touch screen")
+                if (const PadState& p = g_pads.pad(i); p.connected && p.name != TouchControls::NAME)
                     names += (names.empty() ? L"" : L", ") + wide(p.name);
             frontend.gamepads = names;
             frontend.invalidate();
