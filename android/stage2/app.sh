@@ -44,7 +44,11 @@ command -v termux-wake-unlock >/dev/null && { termux-wake-unlock || true; }
 printf '\n\033[1;32mBUILT: %s\033[0m\n' "$OUT"
 if [ -d "$HOME/storage/downloads" ]; then
     cp "$OUT" "$HOME/storage/downloads/sr2.apk"
-    echo "Now open the Files app, then Downloads, and tap sr2.apk. It takes the place of SR2 Forest."
+    # (the Files app's search only knows files that Android has listed)
+    am broadcast --user 0 -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+        -d "file://$(realpath "$HOME/storage/downloads")/sr2.apk" >/dev/null 2>&1 || true
+    echo "Now open the Files app, then Internal storage, then Download, and tap sr2.apk. Its search may not find it yet."
+    echo "It takes the place of SR2 Forest, or of the version before."
     echo "It is made from your ROM: keep it on this phone, never share it."
 else
     echo "It could not be copied to Downloads. Run: termux-setup-storage   then this script again."
