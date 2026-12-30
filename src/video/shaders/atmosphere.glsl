@@ -79,6 +79,14 @@ float atm_hash(vec3 p) {
     return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
 }
 
+#ifdef ATMOSPHERE_NOISE   // (Android port: R3DRenderer::light_noise's picture; blue: random numbers, alpha: blue's 37 and 17 texels on)
+float atm_noise(vec3 x) {
+    vec3 i = floor(x), f = x - i;
+    f = f * f * (3.0 - 2.0 * f);
+    vec2 n = textureLod(ATMOSPHERE_NOISE, (i.xy + i.z * vec2(37.0, 17.0) + f.xy + 0.5) * (1.0 / 256.0), 0.0).ba;
+    return mix(n.x, n.y, f.z);
+}
+#else
 float atm_noise(vec3 x) {
     vec3 i = floor(x);
     vec3 f = fract(x);
@@ -88,6 +96,7 @@ float atm_noise(vec3 x) {
                mix(mix(atm_hash(i + vec3(0, 0, 1)), atm_hash(i + vec3(1, 0, 1)), f.x),
                    mix(atm_hash(i + vec3(0, 1, 1)), atm_hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
 }
+#endif
 
 // Light in the game's own fog (not in the original): instead of one flat
 // colour it gets brighter upwards, where the light comes in between the

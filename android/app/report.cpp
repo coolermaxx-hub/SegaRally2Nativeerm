@@ -44,7 +44,7 @@ static std::string report(const std::string& log, size_t start_bytes, size_t end
         if (n >= 8) std::fill_n(t.begin() + ptrdiff_t(i), n, '*');
         i += n + 1;
     }
-    const std::string s = "SR2 Native on Android, version 3\n";
+    const std::string s = "SR2 Native on Android, version 4\n";
     if (t.size() <= start_bytes + end_bytes) return s + t;
     return s + t.substr(0, start_bytes) + "\n ...\n" + t.substr(t.size() - end_bytes);
 }

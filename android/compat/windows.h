@@ -3,6 +3,7 @@
 // Only on the include path of the Android build; the Windows build never sees it.
 #pragma once
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -65,7 +66,7 @@ inline BOOL MoveFileExA(const char* from, const char* to, DWORD) { return rename
 inline BOOL IsWindowVisible(HWND) { return TRUE; }
 #define THREAD_PRIORITY_BELOW_NORMAL (-1)
 inline HANDLE GetCurrentThread() { return nullptr; }
-inline BOOL SetThreadPriority(HANDLE, int) { return TRUE; }
+inline BOOL SetThreadPriority(HANDLE, int p) { return setpriority(PRIO_PROCESS, 0, p < 0 ? 10 : 0) == 0; }   // (this thread's)
 #define ExitProcess(code) (_Exit(int(code)))
 #define _environ environ
 #define localtime_s(out, in) localtime_r((in), (out))

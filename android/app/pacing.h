@@ -68,7 +68,7 @@ public:
         if (trouble_ >= 3) {
             if (fast && step_ == 1) {   // not every refresh, then; tried again, later each time
                 step_ = 2;
-                every_wait_ = std::min(every_wait_ * 2, 600.0f);
+                every_wait_ = std::min(every_wait_ * 4, 900.0f);
             } else if (chip_trouble_ >= 2 && share_ > SMALLEST) {   // (else it is not the graphics chip's doing)
                 if (grew_) size_wait_ = std::min(size_wait_ * 2, 120.0f);   // it had just been made larger: too soon
                 share_ = std::max(share_ - (chips * 3 > 30 ? 0.10f : 0.05f), SMALLEST);
@@ -99,7 +99,7 @@ private:
     float share_ = 1;
     float trouble_ = 0, chip_trouble_ = 0;       // late images of late, and those the graphics chip was behind
     float calm_ = 0, steady_ = 0;                // seconds on time, seconds since a change for less
-    float size_wait_ = 4, every_wait_ = 5;       // seconds on time before the 3D grows, before every refresh is tried
+    float size_wait_ = 4, every_wait_ = 15;      // seconds on time before the 3D grows, before every refresh is tried
 };
 
 // Which refresh an image is meant to be on the screen at (android_show_at): as

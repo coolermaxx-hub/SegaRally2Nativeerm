@@ -142,6 +142,8 @@ private:
     void run() {
 #ifdef _WIN32
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // (the PNG codec's)
+#endif
+#if defined(_WIN32) || defined(SR2_APP)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
         std::unique_lock<std::mutex> lock(mutex_);

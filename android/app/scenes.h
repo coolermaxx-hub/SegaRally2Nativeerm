@@ -39,6 +39,35 @@ struct Layers2D {
     uint64_t shift_from = ~0ull, shift_to = ~0ull;   // the 2D frames of the back layers' shift
 };
 
+// For compose_light.frag: what each 8x8 cell of the foreground holds, in the third byte (blue:
+// B8G8R8A8) of its first texel, which nothing else uses: 1 pixels of its own, or of a neighbour
+// next to it, or a letter; 2 pictures
+inline void mark_cells(const uint32_t* front, uint32_t* cells) {
+    constexpr int CX = TextHD::CELLS_X, CY = TextHD::CELLS_Y;
+    uint8_t holds[CY][CX] = {};
+    for (int y = 0; y < SCREEN_H; y++) {
+        const uint32_t* row = front + size_t(y) * SCREEN_W;
+        for (int cx = 0; cx < CX; cx++) {
+            uint32_t any = 0;
+            for (int x = std::max(cx * 8 - 1, 0); x < std::min(cx * 8 + 9, SCREEN_W); x++) any |= row[x];
+            if (!any) continue;
+            for (int cy = std::max(y - 1, 0) / 8; cy <= std::min(y + 1, SCREEN_H - 1) / 8; cy++) holds[cy][cx] = 1;
+        }
+    }
+    const uint32_t* list = cells + size_t(CY) * TextHD::ROW_TEXELS;   // the pictures on screen (pack2d.h): rectangle in cells, then which
+    for (uint32_t i = 0, n = list[0] >> 16 & 255; i < n; i++) {
+        const uint32_t rect = list[1 + 2 * i];
+        if ((list[2 + 2 * i] >> 8 & 255) > 127) continue;   // (below the 3D)
+        for (uint32_t y = rect >> 8 & 255; y < std::min(rect >> 24, uint32_t(CY)); y++)
+            for (uint32_t x = rect >> 16 & 255; x < std::min(rect & 255, uint32_t(CX)); x++) holds[y][x] |= 2;
+    }
+    for (int y = 0; y < CY; y++)
+        for (int x = 0; x < CX; x++) {
+            uint32_t& t = cells[size_t(y) * TextHD::ROW_TEXELS + size_t(x) * TextHD::CELL_TEXELS];
+            t = (t & 0xFFFFFF00u) | holds[y][x] | uint32_t(t >> 24 != 0);
+        }
+}
+
 // The 2D layers of a frame made for the renderer, with HD HUD's letters and
 // pictures (app.cpp, compose_2d)
 class Composer2D {
@@ -89,6 +118,7 @@ public:
             auto fresh = pack_.take_new_images();
             std::move(fresh.begin(), fresh.end(), std::back_inserter(pictures_));
         }
+        mark_cells(out.front.data(), out.text_cells.data());
         int offset[3];
         TileGen::front_offset(out.vram.data(), offset);
         out.brightness = float(offset[0] + offset[1] + offset[2]) / (3 * 255.0f);

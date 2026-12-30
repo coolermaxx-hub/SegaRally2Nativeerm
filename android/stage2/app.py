@@ -32,12 +32,13 @@ def shaders(glslang):
     """The renderer's shaders as headers; the ray tracing ones too, which it names but never uses here"""
     folder, src = OUT + "/shaders", "src/video/shaders/"
     os.makedirs(folder, exist_ok=True)
-    own = [f"android/app/{n}" for n in "touch.vert touch.frag shadow.vert shadow.frag".split()]
+    own = [f"android/app/{n}" for n in "touch.vert touch.frag shadow.vert shadow.frag dust.vert dust.frag".split()]
     jobs = [(os.path.basename(f), f, []) for f in glob.glob(src + "*.vert") + glob.glob(src + "*.frag") + own]
     jobs += [(n.replace(".", "_rt."), src + n, ["-DRAY_TRACING"]) for n in "r3d.vert r3d.frag ao.frag car_probe.frag".split()]
     jobs += [("r3d_light.vert", src + "r3d.vert", ["-DLIGHT"]), ("r3d_light.frag", src + "r3d.frag", ["-DLIGHT"]),
-             ("r3d_solid.frag", src + "r3d.frag", ["-DLIGHT", "-DSOLID"])]
-    newest = max(os.path.getmtime(f) for f in glob.glob(src + "*") + own)
+             ("r3d_solid.frag", src + "r3d.frag", ["-DLIGHT", "-DSOLID"]),
+             ("compose_light.frag", src + "compose.frag", ["-DLIGHT"]), ("compose_quick.frag", "android/app/compose_light.frag", [])]
+    newest = max(os.path.getmtime(f) for f in glob.glob(src + "*") + own + ["android/app/light_texture.glsl", "android/app/compose_light.frag"])
 
     def one(job):
         name, source, flags = job

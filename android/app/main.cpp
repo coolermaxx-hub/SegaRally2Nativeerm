@@ -99,10 +99,10 @@ static FrontendSettings phone_defaults() {   // light ones: what a phone draws a
     s.render_scale = 67;
     s.aa = 2;   // OFF
     s.bloom = 0;
-    s.ao = s.car_probes = s.car_shadows = s.soft = s.hdr = s.reflections = s.dust = s.sharpen = false;
+    s.ao = s.car_probes = s.car_shadows = s.soft = s.hdr = s.reflections = s.sharpen = false;
     s.ray_tracing = s.gi = 0;
     s.object_distance = 150;
-    s.shadows = s.hd_hud = s.hd_liveries = s.smooth = true;
+    s.shadows = s.hd_hud = s.hd_liveries = s.smooth = s.dust = true;
     return s;
 }
 
@@ -122,11 +122,17 @@ static FrontendSettings load_settings() {
     s.ray_tracing = s.gi = 0;
     s.reflections = false;
     s.render_scale = std::clamp(s.render_scale, 50, 100);
-    // Settings saved by version 2, which had none of these and wrote them as off: on, once
-    if (!SDL_GetPathInfo(SETTINGS_OF, nullptr)) {
-        s.shadows = s.hd_hud = s.hd_liveries = s.smooth = true;
+    // Settings saved by an earlier version, which wrote what it had not as off: on, once
+    int of = 0;
+    if (FILE* f = fopen(SETTINGS_OF, "r")) {
+        if (fscanf(f, "%d", &of) != 1) of = 0;
+        fclose(f);
+    }
+    if (of < 3) s.shadows = s.hd_hud = s.hd_liveries = s.smooth = true;
+    if (of < 4) {
+        s.dust = true;
         if (SDL_GetPathInfo(SETTINGS, nullptr)) save_settings(s);
-        if (FILE* f = fopen(SETTINGS_OF, "w")) fputs("3\n", f), fclose(f);
+        if (FILE* f = fopen(SETTINGS_OF, "w")) fputs("4\n", f), fclose(f);
     }
     return s;
 }
@@ -138,6 +144,9 @@ static void take_options(const FrontendSettings& s) {
     g_opt.supersample = 1.0f;   // RENDER SCALE is the whole picture's here (g_android_output)
     g_opt.interp = s.smooth;
 }
+
+// What the renderer's shaders are made with or without (R3DRenderer::set_light_more)
+static bool more_light(const Options& o) { return o.hdr || o.soft || o.car_probes || o.car_shadows; }
 
 static void apply_picture_options(R3DRenderer& r, const Options& o) {   // (as app.cpp's)
     r.set_max_aspect(o.max_aspect);
@@ -213,6 +222,7 @@ static SDL_JoystickID pad_in_use() {
 }
 
 int main(int, char**) {
+    setpriority(PRIO_PROCESS, 0, -8);   // and every thread started from here (refused: as it is)
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -290,6 +300,7 @@ int main(int, char**) {
     auto make_renderer = [&] {
         renderer = std::make_unique<R3DRenderer>();
         renderer->set_light(true);
+        renderer->set_light_more(more_light(g_opt));
         if (!renderer->init(presenter, 1.0f, g_opt.msaa, g_opt.aniso)) return false;
         apply_picture_options(*renderer, g_opt);
         renderer->set_text_atlas(flat.text);
@@ -368,6 +379,7 @@ int main(int, char**) {
     // The options that take effect at once: all of them here
     auto apply_settings = [&](FrontendSettings& s) {
         const int msaa = g_opt.msaa;
+        const bool more = more_light(g_opt);
         take_options(s);
         g_sound.set_volume(g_opt.volume);
         g_sound.set_music_gain(g_opt.music);
@@ -382,7 +394,7 @@ int main(int, char**) {
         if (g_android_output != float(s.render_scale) / 100.0f) g_android_output = float(s.render_scale) / 100.0f, g_android_resize = true;
         frontend.scale_at_launch = s.render_scale;
         frontend.aa_at_launch = s.aa;
-        if (msaa != g_opt.msaa) {   // another number of samples: another renderer, given all it had
+        if (msaa != g_opt.msaa || more != more_light(g_opt)) {   // another number of samples, or other shaders: another renderer, given all it had
             const double from = qpc_seconds();
             renderer->shutdown();
             if (!make_renderer()) return false;
@@ -804,12 +816,19 @@ int main(int, char**) {
         if (done - from >= 10) {   // every ten seconds, a line
             const VkPresenter::Timing t = presenter.take_timing();
             const double k = 1000.0 / std::max(1, t.frames);
+            const float front = prep.front_ms.exchange(0), back = prep.back_ms.exchange(0);
+            float gpu = 0;
+            const std::string gpu_text = renderer->take_gpu_average(&gpu);
+            char speed[120];
+            snprintf(speed, sizeof speed, "V4   %.0f FPS   GAME %.0f   GPU %.1f MS   CPU %.0f + %.0f + %.1f MS   3D %.0f%%", presents / (done - from),
+                     double(g_game_frames - frames_from) / (done - from), gpu, front, back, t.record * k, pacer.share() * 100);
+            frontend.phone_speed = wide(speed);
             printf("[%4d s] picture %.1f fps, game %.1f, longest gap %.0f ms, make %.0f+%.0f ms, wait %.1f draw %.1f show %.1f ms, "
                    "%zu polygons, %.0f Hz / %d, %d%% on time (+%d), 3D size %.0f%%, %s, worst %s\n",
                    second += 10, presents / (done - from), double(g_game_frames - frames_from) / (done - from), longest * 1000,
-                   prep.front_ms.exchange(0), prep.back_ms.exchange(0), t.gpu_wait * k, t.record * k, t.present * k,
+                   front, back, t.gpu_wait * k, t.record * k, t.present * k,
                    drawn ? drawn->scene.polygons : size_t(0), 1 / refresh, smooth ? pacer.step() : 0, lead.shown ? lead.even * 100 / lead.shown : -1, lead.refreshes(), pacer.share() * 100,
-                   renderer->take_gpu_average().c_str(), renderer->worst_gpu_frame().c_str());
+                   gpu_text.c_str(), renderer->worst_gpu_frame().c_str());
             from = done, presents = 0, frames_from = g_game_frames, longest = 0, lead.even = lead.shown = 0;
         }
     }

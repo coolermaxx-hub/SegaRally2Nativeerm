@@ -47,6 +47,8 @@ code and data made from your ROM: **it is for your own phone only, never share i
   The touch controls go away when it is used and come back with a touch. One without motors: the phone vibrates.
 - Back pauses the race; in the main menu, twice, it closes the game and copies a short report (speeds, errors; the
   game's addresses hidden) to the clipboard. After a crash the next start copies one.
+- The foot of the pause menu tells how fast the last ten seconds were drawn: images a second, the game's own speed, the
+  graphics chip's and the processor's time for an image (the longest), and the size the 3D was drawn at.
 - `android/app/` is what replaces Windows' part: `main.cpp` (for `app.cpp`), `scenes.h`, `touch_controls.cpp`,
   `ui_android.cpp` (letters by stb_truetype for GDI's, pictures by SDL), `vk_presenter_android.cpp`,
   `audio_android.cpp`, `report.cpp`. The renderer, the runtime and the sound are the project's own files, unchanged;
@@ -68,6 +70,16 @@ code and data made from your ROM: **it is for your own phone only, never share i
   which reads the texture's alpha alone, and a map of 2048x2048.
 - Surfaces without holes are drawn first, with a version of `r3d.frag` that never discards a pixel (`SOLID`), so that
   the graphics chip leaves out what is hidden behind them before shading it. The picture is the same.
+- The game's textures are read four texels at a time, with no whole-number divisions and no tables
+  (`android/app/light_texture.glsl`): the same picture in about half the work for each pixel. Two samples at most along a
+  slanting surface, and the light of the effects that are off is left out of the shaders (`set_light_more`).
+- The drifting banks in the fog, which are noise worked out for every pixel, come from a small picture of random numbers
+  (`light_noise`), as the dust's billows do.
+- The last pass (`android/app/compose_light.frag`) looks for the HUD's letters and pictures only where there are some
+  (`mark_cells` in `scenes.h`), and for the 2D layers behind the 3D only where they show. With BLOOM, HDR, SHARPEN, FXAA or
+  SPEED BLUR on it is the project's own pass again, without its smoothing of 2D art.
+- DUST ENHANCED (on from the start) is drawn by shaders of its own, `android/app/dust.vert` and `dust.frag`: the light, fog
+  and haze once for each puff, the billows from a small picture of noise, and fewer puffs, each thicker.
 - Nothing is written to memory that is not used afterwards (the bloom's source, with BLOOM off).
 - What the processor writes for each image has two copies (`begin_image`), for the image being drawn and the next one.
 

@@ -27,6 +27,9 @@ layout(location = 6) in vec3 params;
 layout(location = 7) flat in uint replace;
 #ifdef LIGHT
 const vec4 dust_light = vec4(0.0, 0.0, 0.0, 1.0);
+layout(constant_id = 0) const bool MORE = true;   // false: none of HDR LIGHTING, SOFT PARTICLES and the cars' own light and shadows
+layout(constant_id = 1) const uint NOISE = 0u;    // the place of a picture of noise (R3DRenderer::light_noise)
+#define ATMOSPHERE_NOISE replacements[nonuniformEXT(NOISE)]
 #else
 layout(location = 8) in vec4 clip_now;
 layout(location = 9) in vec4 clip_before;
@@ -59,6 +62,9 @@ layout(location = 1) out vec4 out_motion;   // DLAA only: pixels from here to th
 layout(location = 2) out vec4 out_glow;     // bloom: the bright part of luminous world surfaces
 
 #include "r3d_texture.glsl"
+#ifdef LIGHT
+#include "../../../android/app/light_texture.glsl"
+#endif
 #ifdef RAY_TRACING
 #define RT_SET 0
 #include "raytrace.glsl"
@@ -68,7 +74,11 @@ layout(location = 2) out vec4 out_glow;     // bloom: the bright part of luminou
 // of the game world, 0..1, from the shadow map drawn from the sun this frame
 bool sun_shadowed() {
     return atm.shadow.x > 0.0 && vp.sun.w > 0.0 &&
+#ifdef LIGHT
+           ((flags & (WORLD | NO_SHADOW)) == WORLD || (MORE && (flags & CAR) != 0u && atm.car_shadow.x > 0.0));
+#else
            ((flags & (WORLD | NO_SHADOW)) == WORLD || ((flags & CAR) != 0u && atm.car_shadow.x > 0.0));
+#endif
 }
 #ifdef RAY_TRACING
 // Whether they are traced here (traced_shadow) instead
@@ -92,6 +102,14 @@ float sun_shadow(vec3 n) {
     vec2 size = vec2(1.0 / atm.shadow.y);
     vec2 st = uv * size - 0.5;
     vec2 b = floor(st), f = st - b;
+#ifdef LIGHT   // (the same without arrays, which a phone's chip keeps in memory)
+    vec2 g = 1.0 - f, texel = 1.0 / size;
+    vec4 z = vec4(lc.z + atm.shadow.w);
+    float shade = dot(vec4(greaterThan(textureGather(shadow_map, b * texel, 0), z)), vec4(g.x, 1.0, g.y, g.x * g.y)) +
+                  dot(vec4(greaterThan(textureGather(shadow_map, (b + vec2(2.0, 0.0)) * texel, 0), z)), vec4(1.0, f.x, f.x * g.y, g.y)) +
+                  dot(vec4(greaterThan(textureGather(shadow_map, (b + vec2(0.0, 2.0)) * texel, 0), z)), vec4(g.x * f.y, f.y, 1.0, g.x)) +
+                  dot(vec4(greaterThan(textureGather(shadow_map, (b + 2.0) * texel, 0), z)), vec4(f.y, f.x * f.y, f.x, 1.0));
+#else
     float wx[4] = float[4](1.0 - f.x, 1.0, 1.0, f.x);   // texels b-1 .. b+2
     float wy[4] = float[4](1.0 - f.y, 1.0, 1.0, f.y);
     float shade = 0.0;
@@ -104,6 +122,7 @@ float sun_shadow(vec3 n) {
             shade += hit.w * wx[2 * x] * wy[2 * y] + hit.z * wx[2 * x + 1] * wy[2 * y] +
                      hit.x * wx[2 * x] * wy[2 * y + 1] + hit.y * wx[2 * x + 1] * wy[2 * y + 1];
         }
+#endif
     float lit = 1.0 - shade / 9.0;
     // Fades out towards the edge of the shadow map
     vec2 edge = min(uv, 1.0 - uv);
@@ -117,6 +136,9 @@ float sun_shadow(vec3 n) {
 // middle, front: car_probe.frag) blended by where along the car the pixel
 // lies. (1, 1) elsewhere, or with them off
 vec2 car_light() {
+#ifdef LIGHT
+    if (!MORE) return vec2(1.0);
+#endif
     int cars = int(atm.car_probe.x + 0.5);
     if (cars == 0 || (flags & CAR) == 0u) return vec2(1.0);
     // The car whose middle is nearest (each car's own viewport: they are far
@@ -268,6 +290,7 @@ float traced_shadow(vec4 disc, vec2 block) {
 }
 #endif
 
+#ifndef LIGHT   // (light_texture.glsl)
 vec4 fetch(ivec2 base, ivec2 size, ivec2 c, uint fmt) {
     c.x = wrap(c.x, size.x, (flags & MIRROR_U) != 0u);
     c.y = wrap(c.y, size.y, (flags & MIRROR_V) != 0u);
@@ -314,6 +337,7 @@ vec4 bilinear(ivec2 base, ivec2 size, vec2 st, int level, uint fmt) {
     d.rgb *= d.a;
     return mix(mix(a, bb, f.x), mix(c, d, f.x), f.y);
 }
+#endif
 
 // duv_dx/duv_dy: screen-space derivatives of uv, taken in uniform control flow
 vec4 sample_texture(vec2 duv_dx, vec2 duv_dy) {
@@ -329,6 +353,9 @@ vec4 sample_texture(vec2 duv_dx, vec2 duv_dy) {
         }
         return c;
     }
+#ifdef LIGHT
+    return light_texture(tex, flags, uv, duv_dx, duv_dy, vp.quality.y);
+#else
     ivec2 base = ivec2(int(tex & 2047u), int((tex >> 11) & 2047u));
     ivec2 size = ivec2(32 << int((tex >> 22) & 7u), 32 << int((tex >> 25) & 7u));
     uint fmt = (tex >> 28) & 15u;
@@ -363,6 +390,7 @@ vec4 sample_texture(vec2 duv_dx, vec2 duv_dy) {
     }
     sum.rgb = sum.a > 0.0 ? sum.rgb / sum.a : vec3(0.0);
     return sum;
+#endif
 }
 
 // Global illumination (not in the original): the colour of the ambient
@@ -504,7 +532,7 @@ void main() {
     gl_SampleMask[0] = -1;   // a statically written mask must be set on every path
 #endif
     vec4 col = color;
-#ifndef SOLID
+#ifndef LIGHT   // (android/app/dust.frag there)
     if ((flags & DUST) != 0u) {   // only in the translucent pass
         if (vp.quality.x <= -1000.0 || vp.quality.x > 0.0 || vp.fog_color.w < 0.0) discard;
         bool puff = (tex & 3u) == 0u;
@@ -538,9 +566,7 @@ void main() {
         // it: DLAA/DLSS looked for the history of the road there, a frame's
         // travel up the screen, and found the car's bumper (a ghost of it in
         // the dust under the car). Blended over what is behind as the cloud is
-#ifndef LIGHT
         out_motion.w = atm.dust_mv.x > 0.0 ? smoothstep(atm.dust_mv.y, atm.dust_mv.z, c.a) : 0.0;
-#endif
         return;
     }
 #endif
@@ -648,6 +674,7 @@ void main() {
             light = s * vp.sun.w * atm.sunlight.x * vec3(1.0, 1.0 - 0.05 * w, 1.0 - 0.14 * w) +
                     ambient * atm.sunlight.y * vec3(1.0 - 0.06 * w, 1.0, 1.0 + 0.08 * w);
         }
+#ifndef LIGHT
         // Global illumination: the ambient light in the colour of the sky
         if (atm.gi.y > 0.0 && atm.sunlight.z > 0.0) {
             bool clear = (flags & WORLD) != 0u;
@@ -655,6 +682,7 @@ void main() {
             float a = ambient * (clear ? atm.sunlight.y : 1.0);
             light += a * (sky_ambient(n) - (clear ? vec3(1.0 - 0.06 * w, 1.0, 1.0 + 0.08 * w) : vec3(1.0)));
         }
+#endif
 #ifdef RAY_TRACING
         // Global illumination (not in the original; GLOBAL ILLUMINATION): the
         // player's car takes the light the ground and the scenery around it
@@ -714,10 +742,15 @@ void main() {
         c.rgb *= light;
         if ((flags & SPECULAR) != 0u) {
             uint shin = (flags >> 10) & 3u;
+#ifdef LIGHT   // (the same, without the tables)
+            float f = pow(max(s, 0.0), float(8u << shin)) * max(1.6, 0.8 * float(shin + 1u)) * params.z * vp.sun.w *
+                      (atm.sunlight.z > 0.0 && (flags & WORLD) != 0u ? atm.sunlight.x : 1.0);
+#else
             float powers[4] = float[](8.0, 16.0, 32.0, 64.0);
             float scales[4] = float[](1.6, 1.6, 2.4, 3.2);
             float f = pow(max(s, 0.0), powers[shin]) * scales[shin] * params.z * vp.sun.w *
                       (atm.sunlight.z > 0.0 && (flags & WORLD) != 0u ? atm.sunlight.x : 1.0);
+#endif
             c.rgb += f;
         }
     }

@@ -2286,7 +2286,7 @@ void Frontend::draw_side_menu(const std::vector<Item>& list) {
     if (screen_ != Screen::Main || starting) keys.push_back({L"B", L"ESC", L"BACK"});
     if (phone && !pad_prompts) {   // (driven by touch: no keys)
         keys.clear();
-        text(ITEM, U(17), L"MODIFIED VERSION FOR ANDROID", w - U(70), fy - U(4), 2, {FOOT, FOOT});
+        text(ITEM, U(17), screen_ == Screen::Pause && !phone_speed.empty() ? phone_speed : L"MODIFIED VERSION FOR ANDROID", w - U(70), fy - U(4), 2, {FOOT, FOOT});
     }
     int kh = U(36), ky = fy + U(12) - kh / 2, x = w - U(70) + U(40);
     for (const Key& k : keys) x -= prompt_width(kh, k.pad, k.key, k.what);

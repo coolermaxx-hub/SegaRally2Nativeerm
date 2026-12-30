@@ -189,6 +189,10 @@ bool is_snow(V3 c) {
 }
 uint64_t g_fan_frame[64] = {};   // the last frame each viewport had a fan (its bits may outlast it a moment)
 
+#ifdef SR2_APP
+constexpr float FEWER = 1.6f;   // so many puffs' worth in each
+#endif
+
 void emit_puff(const Ribbon& r, V3 at, V3 wheel_vel, float speed, float back, float lod, Rng& rng) {
     if (g_parts.size() >= MAX_PUFFS + MAX_CLODS) return;
     size_t puffs = 0;
@@ -256,6 +260,9 @@ void emit_puff(const Ribbon& r, V3 at, V3 wheel_vel, float speed, float back, fl
         V3 w = V3{0.84f, 0.86f, 0.88f} * 0.58f + dust_color(r.rgb) * 0.42f;
         p.color = rgba(w * rng.r(0.92f, 1.05f));
     }
+#ifdef SR2_APP   // (as much of the road seen through one as through FEWER of them)
+    p.alpha = 1.0f - std::pow(1.0f - std::min(p.alpha, 0.99f), FEWER);
+#endif
     p.seed = hash32(rng.s);
     p.age = 0;
     // Its share of the frame already gone by
@@ -389,6 +396,9 @@ void emit_along(Emitter& e, const Ribbon& r, V3 a, V3 b, float frames, float dis
     // (water comes up thick; the low cloud needs fewer, overlapping less where
     // it is raised: thinner there, and less to draw with the camera in it)
     float spacing = (r.wet ? 0.42f : 0.8f) * lod;
+#ifdef SR2_APP   // (a phone: fewer and thicker, each layer of them costs)
+    spacing *= FEWER;
+#endif
     e.carry += dist;
     while (e.carry >= spacing) {
         e.carry -= spacing;
@@ -474,6 +484,10 @@ void draw(const Frame& f, const Frame& before, std::vector<R3DVertex>& out) {
             if (a * nearf < 0.02f) continue;
             uint32_t color = (p.color & 0x00FFFFFFu) | uint32_t(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f) << 24;
             for (int k = 0; k < 4; k++) q[k] = vertex(corner[k], corner[k] - delta, d, uv[k][0], uv[k][1], p, t, s, color);
+#ifdef SR2_APP   // the eye's height over the road the puff was raised from: it fades into it by that (android/app/dust.frag)
+            const float eye_height = -dot(f.o, f.y) - p.ground;
+            for (R3DVertex& x : q) memcpy(&x.replace, &eye_height, sizeof(eye_height));
+#endif
         } else {
             // A short streak along its way (what the eye makes of a stone in flight), at least its own size
             // (as the eye moving with the camera sees it)

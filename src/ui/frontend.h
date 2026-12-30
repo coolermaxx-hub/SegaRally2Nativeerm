@@ -69,6 +69,7 @@ public:
     // has nothing for left out, and DEBUG offered to everyone as QUICK RACE, on FOREST at first
     bool phone = false;
     float phone_scale = 1;
+    std::wstring phone_speed;   // how fast the game has been drawn of late: at the foot of the pause menu, for a screenshot
     void for_phone(float scale) { phone = true, phone_scale = scale, debug_course_ = 4; }
     bool on_phone(int id) const;   // a settings row a phone has something for
     void scroll(int rows);         // a finger slid along the settings or the records: the list follows it

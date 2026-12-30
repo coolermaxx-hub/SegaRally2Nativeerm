@@ -24,6 +24,10 @@
 #include "r3d_light.frag.h"
 #include "r3d_light.vert.h"
 #include "r3d_solid.frag.h"
+#include "dust.vert.h"
+#include "dust.frag.h"
+#include "compose_light.frag.h"
+#include "compose_quick.frag.h"
 #include "shadow.frag.h"
 #include "shadow.vert.h"
 #endif
@@ -303,7 +307,7 @@ bool R3DRenderer::init(VkPresenter& vk, float supersample, int msaa, int aniso, 
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     si.anisotropyEnable = VK_TRUE;
-    si.maxAnisotropy = std::min(16.0f, props.limits.maxSamplerAnisotropy);
+    si.maxAnisotropy = std::min(light_ ? 4.0f : 16.0f, props.limits.maxSamplerAnisotropy);
     si.maxLod = VK_LOD_CLAMP_NONE;
     vkCreateSampler(dev_, &si, nullptr, &replace_sampler_);
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -563,7 +567,7 @@ bool R3DRenderer::init(VkPresenter& vk, float supersample, int msaa, int aniso, 
     bool pipelines = create_pipelines();
     starting_ = false;
     boot_step("pipelines (shaders)", step);
-    return pipelines;
+    return pipelines && (!light_ || light_noise());
 }
 
 // The composition's sets: the main one and, as set 1, the bloom / exposure /
@@ -584,6 +588,10 @@ VkPipeline R3DRenderer::make_pipeline(const PipelineDesc& d) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, d.vs, "main"};
     stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, d.fs, "main"};
+    const uint32_t constants[2] = {light_more_, texture_slots_ - 1};   // r3d.frag's MORE and NOISE
+    const VkSpecializationMapEntry places[2] = {{0, 0, 4}, {1, 4, 4}};
+    const VkSpecializationInfo special{2, places, sizeof(constants), constants};
+    if (light_) stages[1].pSpecializationInfo = &special;
 
     VkVertexInputBindingDescription binding{0, sizeof(R3DVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription attrs[9] = {
@@ -744,10 +752,17 @@ bool R3DRenderer::create_pipelines() {
         for (VkShaderModule m : {r3d_vs, r3d_fs}) vkDestroyShaderModule(dev_, m, nullptr);
         r3d_vs = load(spv_r3d_light_vert, sizeof(spv_r3d_light_vert));
         r3d_fs = load(spv_r3d_light_frag, sizeof(spv_r3d_light_frag));
+        mix(&light_more_, sizeof(light_more_));
     }
 #endif
     VkShaderModule c_vs = load(spv_compose_vert, sizeof(spv_compose_vert));
     VkShaderModule c_fs = load(spv_compose_frag, sizeof(spv_compose_frag));
+#ifdef SR2_APP
+    if (light_) {
+        vkDestroyShaderModule(dev_, c_fs, nullptr);
+        c_fs = load(spv_compose_light_frag, sizeof(spv_compose_light_frag));
+    }
+#endif
     VkShaderModule b_fs = load(spv_bloom_frag, sizeof(spv_bloom_frag));
     VkShaderModule ao_fs = rt_.ready() ? load(spv_ao_rt_frag, sizeof(spv_ao_rt_frag))
                                        : load(spv_ao_frag, sizeof(spv_ao_frag));
@@ -763,7 +778,7 @@ bool R3DRenderer::create_pipelines() {
     // made (make_pipeline)
     bool kept = vk_->pipelines_kept(shaders);
     wait_made_ = 0;
-    wait_of_ = starting_ && !kept ? 13 : 0;
+    wait_of_ = starting_ && !kept ? light_ ? 19 : 13 : 0;
     if (wait_of_) vk_->show_wait(WAIT_LINE, 0.0f);
     // The world: 3D geometry into the HDR image, with the motion and glow slots
     PipelineDesc world{.vs = r3d_vs, .fs = r3d_fs, .layout = r3d_layout_, .color = VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -798,13 +813,24 @@ bool R3DRenderer::create_pipelines() {
         PipelineDesc solid = world;
         solid.fs = load(spv_r3d_solid_frag, sizeof(spv_r3d_solid_frag));
         solid_ = make_pipeline(solid);
-        for (auto m : {quick_vs, quick_fs, solid.fs}) vkDestroyShaderModule(dev_, m, nullptr);
+        PipelineDesc dust = translucent;
+        dust.vs = load(spv_dust_vert, sizeof(spv_dust_vert)), dust.fs = load(spv_dust_frag, sizeof(spv_dust_frag));
+        dust_ = make_pipeline(dust);
+        for (auto m : {quick_vs, quick_fs, solid.fs, dust.vs, dust.fs}) vkDestroyShaderModule(dev_, m, nullptr);
     }
 #endif
     // Full-screen passes: a triangle over the target, no vertex input
     compose_format_ = vk_->swap_format();
     PipelineDesc compose{.vs = c_vs, .fs = c_fs, .layout = compose_layout_, .color = compose_format_};
     compose_ = make_pipeline(compose);
+#ifdef SR2_APP
+    if (light_) {
+        PipelineDesc quick = compose;
+        quick.fs = load(spv_compose_quick_frag, sizeof(spv_compose_quick_frag));
+        compose_quick_ = make_pipeline(quick);
+        vkDestroyShaderModule(dev_, quick.fs, nullptr);
+    }
+#endif
     PipelineDesc blur{.vs = c_vs, .fs = b_fs, .layout = bloom_layout_, .color = VK_FORMAT_R8G8B8A8_UNORM};
     bloom_ = make_pipeline(blur);
     // A twentieth of the way per frame: the eye adapts over about a second
@@ -986,8 +1012,8 @@ void R3DRenderer::ensure_targets(uint32_t w, uint32_t h, uint32_t up_w, uint32_t
     else bind_scene_image(color_.view, color_.alpha_view);
     VkDescriptorImageInfo infos[3] = {
         {linear_, color_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearest_, front_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {nearest_, back_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {light_ ? linear_ : nearest_, front_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},   // (compose.frag reads whole texels)
+        {light_ ? linear_ : nearest_, back_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
     };
     VkWriteDescriptorSet w3[3];
     for (uint32_t i = 1; i < 3; i++) {
@@ -1197,6 +1223,41 @@ bool R3DRenderer::upload_slot(VkDescriptorSet set, uint32_t binding, VkSampler s
     }
     vkUpdateDescriptorSets(dev_, 1, &wr, 0, nullptr);
     return ok;
+}
+
+// Red: the billows of a cloud of dust, green: finer ones; each fits together with itself all round.
+// Blue and alpha: random numbers, for atmosphere.glsl's noise
+bool R3DRenderer::light_noise() {
+    constexpr int N = 256;
+    std::vector<uint8_t> rgba(size_t(N * N * 4), 255);
+    for (int c = 0; c < 2; c++) {
+        auto at = [&](int x, int y, int cells) {   // 0..1, a cell's corner
+            uint32_t h = uint32_t(x % cells) * 374761393u + uint32_t(y % cells) * 668265263u + uint32_t(cells * 7 + c) * 2246822519u;
+            h = (h ^ h >> 13) * 1274126177u;
+            return float((h ^ h >> 16) & 0xFFFF) / 65535.0f;
+        };
+        for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++) {
+                float sum = 0, share = 0.5f / 0.875f;
+                for (int cells = 14; cells < 60; cells *= 2, share *= 0.5f) {
+                    const float px = float(x * cells) / N, py = float(y * cells) / N;
+                    const int ix = int(px), iy = int(py);
+                    float fx = px - float(ix), fy = py - float(iy);
+                    fx *= fx * (3 - 2 * fx), fy *= fy * (3 - 2 * fy);
+                    sum += share * std::lerp(std::lerp(at(ix, iy, cells), at(ix + 1, iy, cells), fx), std::lerp(at(ix, iy + 1, cells), at(ix + 1, iy + 1, cells), fx), fy);
+                }
+                rgba[size_t((y * N + x) * 4 + c)] = uint8_t(std::clamp(sum, 0.0f, 1.0f) * 255.0f + 0.5f);
+            }
+    }
+    auto random = [](int x, int y) {
+        uint32_t h = uint32_t(x & (N - 1)) * 374761393u + uint32_t(y & (N - 1)) * 668265263u + 77u;
+        h = (h ^ h >> 13) * 1274126177u;
+        return uint8_t((h ^ h >> 16) >> 8);
+    };
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) rgba[size_t((y * N + x) * 4 + 2)] = random(x, y), rgba[size_t((y * N + x) * 4 + 3)] = random(x + 37, y + 17);
+    // (for the composition too, where slot 0 holds none of the 2D pictures)
+    return upload_slot(r3d_set_, 1, replace_sampler_, texture_slots_ - 1, N, N, rgba) && upload_slot(compose_set_, 3, replace_sampler_, 0, N, N, rgba);
 }
 
 void R3DRenderer::add_replacements(const std::vector<RgbaImage>& images) {
@@ -2217,6 +2278,13 @@ void R3DRenderer::record_world(const Frame& f) {
                             a = b;
                         }
                     };
+                    if (light_ && pass == 1 && (vs[v.trans_first].flags & R3D_DUST)) {   // (a viewport of its own: r3d_dust.cpp)
+                        vkCmdPushConstants(cmd, r3d_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dust_);
+                        vkCmdDraw(cmd, count, 1, v.trans_first, 0);
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, translucent_);
+                        continue;
+                    }
                     if (pass == 1) {
                         ViewportPush pd = pc;
                         pd.quality[0] = -1000.0f;
@@ -2648,7 +2716,8 @@ void R3DRenderer::record_compose(const Frame& f, const ComposePush& pc, VkImageV
     ti.colorAttachmentCount = 1;
     ti.pColorAttachments = &ta;
     vkCmdBeginRendering(cmd, &ti);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compose_);
+    const bool plain = light_ && pc.sky[3] == 0 && pc.effects[0] <= 0 && pc.hud[1] == 0 && pc.sharpen[0] == 0 && pc.sharpen[1] == 0 && pc.motion[1] <= 0;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, plain ? compose_quick_ : compose_);
     bind_compose_sets(cmd, compose_fx_set_);
     VkViewport full{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &full);
@@ -2831,8 +2900,9 @@ void R3DRenderer::update_dynamic_scale(double gpu_ms) {
 }
 
 // The images' average since the last call, for the phone's log
-std::string R3DRenderer::take_gpu_average() {
+std::string R3DRenderer::take_gpu_average(float* ms) {
     const double n = std::max<uint32_t>(uint32_t(gpu_frames_), 1);
+    if (ms) *ms = float(gpu_sum_[0] / n);
     char text[160];
     snprintf(text, sizeof text, "gpu %.1f ms on average (shadows %.1f, 3D %.1f, last %.1f)", gpu_sum_[0] / n, gpu_sum_[GPU_SHADOWS] / n,
              (gpu_sum_[GPU_AO_FROM] + gpu_sum_[GPU_AO_TO] + gpu_sum_[GPU_WORLD]) / n, gpu_sum_[GPU_COMPOSE] / n);
@@ -2904,7 +2974,7 @@ void R3DRenderer::gpu_time_mark(VkCommandBuffer cmd, uint32_t index) {
 void R3DRenderer::shutdown() {
     if (!dev_) return;
     vkDeviceWaitIdle(dev_);
-    for (auto p : {opaque_, translucent_, blob_, trans_depth_, shadow_, shadow_quick_[0], shadow_quick_[1], solid_, compose_measure_, compose_, bloom_, compose_glow_, ao_pass_, ao_apply_, ao_apply_glow_, alpha_taa_, car_probe_pass_})
+    for (auto p : {opaque_, translucent_, blob_, trans_depth_, shadow_, shadow_quick_[0], shadow_quick_[1], solid_, dust_, compose_quick_, compose_measure_, compose_, bloom_, compose_glow_, ao_pass_, ao_apply_, ao_apply_glow_, alpha_taa_, car_probe_pass_})
         if (p) vkDestroyPipeline(dev_, p, nullptr);
     dlaa_.shutdown();
     rt_.shutdown();

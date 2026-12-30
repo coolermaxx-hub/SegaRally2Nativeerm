@@ -13,6 +13,9 @@ layout(set = 0, binding = 1) uniform sampler2D layer2d_front;
 layout(set = 0, binding = 2) uniform sampler2D layer2d_back;
 layout(set = 0, binding = 3) uniform sampler2D overlays[256];   // 2D replacement pictures (pack2d.h)
 #define ATMOSPHERE_BINDING 4
+#ifdef LIGHT
+#define ATMOSPHERE_NOISE overlays[0]   // (Android port: R3DRenderer::light_noise)
+#endif
 #include "atmosphere.glsl"
 layout(set = 0, binding = 5) uniform sampler2D text_atlas;   // high-resolution text (text_hd.h)
 layout(set = 0, binding = 6) uniform sampler2D text_cells;
@@ -207,7 +210,11 @@ vec4 sharp_pixels(sampler2D layer, vec2 q, ivec2 size) {
 }
 
 vec4 layer(sampler2D tex, vec2 q, ivec2 size) {
+#ifdef LIGHT   // (Android port: never smoothed there, and xBR alone is most of this shader)
+    return sharp_pixels(tex, q, size);
+#else
     return pc.filter2d.x > 0.5 ? xbr(tex, q, size) : sharp_pixels(tex, q, size);
+#endif
 }
 
 // ---- Backdrop replacements ---------------------------------------------------

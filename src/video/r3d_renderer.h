@@ -50,7 +50,7 @@ public:
     bool init(VkPresenter& vk, float supersample, int msaa, int aniso, bool dlaa = false, int dlss_mode = 0,
               int dlss_model = 0);
     // Texture pack images the GPU can hold at once (TexturePack::set_max_slots)
-    uint32_t texture_slots() const { return texture_slots_; }
+    uint32_t texture_slots() const { return light_ ? texture_slots_ - 1 : texture_slots_; }   // (set_light: the last is the dust's noise)
     int msaa_samples() const { return int(samples_); }
     bool dlaa_active() const { return dlaa_.ready(); }
     bool dlss_upscaling() const { return dlaa_.ready() && upscale_ > 1.0f; }
@@ -115,12 +115,15 @@ public:
     // to memory that is not used. An image may be recorded while the one before is still
     // drawn; the one before that must be done before anything is given for it
     void set_light(bool on) { light_ = on; }
+    // ... and with less in its shaders, while none of these options is on (before init too):
+    // HDR lighting, soft particles, the cars' own light and shadows
+    void set_light_more(bool on) { light_more_ = on; }
     // ... after set_scene, while the graphics chip is still at the last image: the new scene copied to it
     void stage_scene();
     // ... the 3D drawn at this share of its size, each way (0.6 to 1), and enlarged by the composition
     void set_drawn_share(float share) { dyn_scale_ = share; }
     float last_gpu_ms() const { return last_gpu_ms_; }
-    std::string take_gpu_average();
+    std::string take_gpu_average(float* ms = nullptr);
     void set_max_aspect(float aspect) { max_aspect_ = aspect; }
     void set_pixel_aspect(float a) { px_aspect_ = a; }   // Options::pixel_aspect
     // true: 2D layers upscaled with xBR; false: plain square pixels
@@ -304,8 +307,10 @@ private:
     VkPipeline shadow_ = VK_NULL_HANDLE;
     // set_light: quick shadows for solid and for cut-out surfaces (the rest: shadow_), and the
     // surfaces without holes; the scene's triangles sorted for them, as indices (sort_light)
-    bool light_ = false;
+    bool light_ = false, light_more_ = true;
     VkPipeline shadow_quick_[2] = {}, solid_ = VK_NULL_HANDLE;
+    VkPipeline dust_ = VK_NULL_HANDLE, compose_quick_ = VK_NULL_HANDLE;   // (android/app/dust.frag, compose_light.frag)
+    bool light_noise();                      // the dust's picture of noise
     struct LightRange { uint32_t solid_first, solid_count, holed_first, holed_count; };   // a viewport's
     std::vector<uint32_t> light_kinds_[5];   // shadows: solid, cut-out, the rest; drawn: solid, with holes
     uint32_t light_first_[5] = {};           // where each starts in the buffer
